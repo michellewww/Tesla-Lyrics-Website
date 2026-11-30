@@ -149,7 +149,7 @@ function meta(t) {
   return { ...rest, imageSmall: t.image, imageMedium: t.image };
 }
 
-export function createDemo({ now = () => performance.now(), latencyMs = 40, reportLagMs = 0 } = {}) {
+export function createDemo({ now = () => performance.now(), latencyMs = 40, reportLagMs = 0, quiet = false } = {}) {
   let index = 0;
   let baseMs = 0;
   let baseAt = now();
@@ -173,10 +173,14 @@ export function createDemo({ now = () => performance.now(), latencyMs = 40, repo
     const v = ++version;
     if (!reportLagMs) reported = snap;
     else {
-      setTimeout(() => (reported = { ...snap, baseAt: now() }), reportLagMs);
-      setTimeout(() => v === version && (reported = snap), reportLagMs + 6000);
+      setTimeout(() => stamp((reported = { ...snap, baseAt: now() })), reportLagMs);
+      // ?demo&lag=3&quiet: the "car" never reports again by itself, only when nudged.
+      if (!quiet) setTimeout(() => v === version && stamp((reported = snap)), reportLagMs + 6000);
     }
   }
+  // Spotify's "state last changed" timestamp, as in the real API.
+  let stateAt = Date.now();
+  const stamp = () => (stateAt = Date.now());
 
   function advanceIfEnded() {
     let moved = false;
@@ -203,7 +207,26 @@ export function createDemo({ now = () => performance.now(), latencyMs = 40, repo
         track: meta(t),
         progressMs: Math.round(at),
         sampledAt: now(),
+        stateAt,
       };
+    },
+    // For the nudge experiment: a command makes the "car" report where it really is.
+    async playbackModes() {
+      const r = reportLagMs ? reported : snapshot();
+      const t = DEMO_TRACKS[r.index];
+      return {
+        trackId: t.id,
+        isPlaying: r.playing,
+        repeat: 'off',
+        stateAt,
+        progressMs: Math.min(t.durationMs, r.baseMs + (r.playing ? now() - r.baseAt : 0)),
+        sampledAt: now(),
+      };
+    },
+    async setRepeat() {
+      await sleep(300);
+      reported = snapshot();
+      stamp();
     },
     async play() {
       if (!playing) {

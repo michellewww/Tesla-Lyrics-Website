@@ -100,6 +100,17 @@ export class PlaybackSync {
     this.ownChangeAt = this.touchedAt = this.now();
   }
 
+  /**
+   * The player has just reported afresh (see nudge.js): Spotify's timeline is where the
+   * song really is, so nothing needs adding to it.
+   */
+  trustSpotify() {
+    if (this.pendingSeek) return;
+    this.offset = 0;
+    this.fresh = true;
+    this.#apply();
+  }
+
   /** The user tapped a line: show it now and hold it until Spotify confirms. */
   seek(ms) {
     const at = this.now();

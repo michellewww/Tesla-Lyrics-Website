@@ -159,8 +159,26 @@ export function createSpotify({ auth, fetchFn = (...a) => globalThis.fetch(...a)
       // Half the round trip is how far off that guess can be; sync.js won't place the
       // position from a reply that took seconds.
       pb.uncertaintyMs = Math.max(0, timing.received - timing.sent) / 2;
+      // When the playing device last told Spotify its state (Spotify's own clock).
+      pb.stateAt = data?.timestamp ?? null;
       return pb;
     },
+    /** Repeat mode and the raw playback state, for the "nudge" experiment (nudge.js). */
+    async playbackModes() {
+      const sent = now();
+      const data = await api('GET', '/me/player');
+      if (!data) return null;
+      return {
+        trackId: data.item?.id ?? null,
+        isPlaying: Boolean(data.is_playing),
+        repeat: data.repeat_state || 'off',
+        stateAt: data.timestamp ?? null,
+        progressMs: data.progress_ms ?? 0,
+        sampledAt: (sent + now()) / 2,
+      };
+    },
+    /** Set the repeat mode: 'off', 'context' or 'track'. */
+    setRepeat: (mode) => api('PUT', '/me/player/repeat', { query: { state: mode } }),
     /**
      * The playing track's names in English. Spotify localises names (notably Chinese,
      * Japanese and Korean artists) by the browser's language, while LRCLIB often has

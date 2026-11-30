@@ -4,6 +4,7 @@ import { ApiError, AuthRequiredError, RateLimitError, createSpotify } from './sp
 import { createLyricsProvider } from './lyrics.js';
 import { createQQLyrics } from './qq.js';
 import { createNeteaseLyrics } from './netease.js';
+import { createNudger } from './nudge.js';
 import { PlaybackSync } from './sync.js';
 import { findActiveIndex, withIntro } from './lrc.js';
 import { guessLang, lineSegments, segmentProgress } from './karaoke.js';
@@ -141,8 +142,15 @@ async function boot() {
   if (DEMO) {
     // ?demo&lag=5 reports every change 5 s late (and behind), like a car's Spotify.
     const lagSec = Number(new URLSearchParams(location.search).get('lag'));
-    const demo = createDemo({ reportLagMs: Number.isFinite(lagSec) && lagSec > 0 ? lagSec * 1000 : 0 });
+    const demo = createDemo({
+      reportLagMs: Number.isFinite(lagSec) && lagSec > 0 ? lagSec * 1000 : 0,
+      quiet: new URLSearchParams(location.search).has('quiet'),
+    });
     state.player = demo.player;
+    // ?nudge tries the re-report experiment against the demo's simulated car.
+    if (new URLSearchParams(location.search).has('nudge')) {
+      state.nudger = createNudger({ player: state.player, storage: null, onFresh: () => clock.trustSpotify() });
+    }
     state.lyricsProvider = demo.lyrics;
     document.body.classList.add('is-demo');
     $('menu-logout').hidden = true;
@@ -180,6 +188,7 @@ async function boot() {
   }
 
   state.player = createSpotify({ auth: state.auth });
+  state.nudger = createNudger({ player: state.player, storage, onFresh: () => clock.trustSpotify() });
   // Other lyric sources, in order: QQ Music (your own relay, if set), then NetEase.
   const others = [
     CONFIG.lyricsRelay && createQQLyrics({ relay: CONFIG.lyricsRelay }),
@@ -379,7 +388,8 @@ function applyPlayback(pb) {
   state.isPlaying = pb.isPlaying;
 
   const track = pb.track;
-  if ((track?.id ?? null) !== (state.track?.id ?? null)) setTrack(track);
+  const changed = (track?.id ?? null) !== (state.track?.id ?? null);
+  if (changed) setTrack(track);
 
   if (track) {
     clock.report({
@@ -390,6 +400,9 @@ function applyPlayback(pb) {
       isPlaying: pb.isPlaying,
       durationMs: track.durationMs,
     });
+    // Experiment (nudge.js): ask the player to report afresh after each song change.
+    if (changed && pb.isPlaying) state.nudger?.trackStarted(track);
+    else state.nudger?.report(pb);
   } else {
     clock.stop();
   }
@@ -1102,6 +1115,13 @@ async function checkConnection() {
     }
     nodes.push(list);
     if (info.error) nodes.push(para(t('conn.error', { msg: info.error.message })));
+    // The re-report experiment (nudge.js): what the car has done with it so far.
+    const n = state.nudger?.summary();
+    if (n && n.sent + n.failed > 0) {
+      const secs = n.shiftsMs.map((ms) => (ms / 1000).toFixed(1)).join(', ');
+      nodes.push(para(t('conn.nudge', { sent: n.sent, answered: n.answered, corrected: n.corrected }) + (secs ? ` ${t('conn.nudgeShifts', { secs })}` : '')));
+      if (n.failed) nodes.push(para(t('conn.nudgeFailed', { failed: n.failed, msg: n.lastError || '' })));
+    }
     nodes.push(para(t('conn.carHint'), 'note'));
     box.replaceChildren(...nodes);
   } catch (e) {
