@@ -11,6 +11,10 @@
 // command to the refreshed state appearing is how late that report is. sync.js adds it to
 // the lyrics (applyAnswer).
 //
+// It keeps asking every so often while the song plays. That keeps the timing fresh, and
+// it matters for another reason: a report can get lost altogether — the car moves on to
+// the next song and Spotify never hears — and the next answer then brings the news.
+//
 // Every song's outcome is kept in a small log, shown in the Debug section of the settings.
 const KEY = 'sync:nudges';
 const KEEP = 20;
@@ -30,6 +34,7 @@ export function createNudger({
   // How long to wait for an answer before asking again. Long, because an answer that
   // turned up after the next request would be timed against the wrong one.
   watchMs = 9000,
+  repeatMs = 25_000, // how long after an answer (or giving up) to ask again during a song
   schedule = (fn, ms) => setTimeout(fn, ms),
   cancel = (id) => clearTimeout(id),
   onSent = () => {}, // a request went out
@@ -45,6 +50,11 @@ export function createNudger({
   }
   let timer = null;
   let watching = null;
+  // How far Spotify's clock is from this device's (its timestamps minus ours), narrowed
+  // down a little by every answer. Spotify stamps the moment it hears a report, so with
+  // this the arrival is known exactly instead of "some time between two replies".
+  let skew = null; // { lo, hi } in ms
+  const wallAt = (t) => wallClock() - (now() - t);
 
   function save() {
     try {
@@ -114,7 +124,7 @@ export function createNudger({
       timer = schedule(() => nudge(track, entry), delayMs);
     },
 
-    /** True while an answer is awaited: the app polls faster then, to time it well. */
+    /** True while an answer is awaited. */
     waiting: () => Boolean(watching),
 
     /** Every reply from Spotify: has the player answered? */
@@ -130,21 +140,42 @@ export function createNudger({
       if (pb.stateAt != null && pb.stateAt !== w.stateAt) {
         watching = null;
         // The report reached Spotify somewhere between the last reply that still showed
-        // the old state and this one.
-        const heardAt = (Math.max(w.unchangedAt, w.commandAt) + Math.max(pb.sampledAt, w.commandAt)) / 2;
+        // the old state and this one. Spotify's timestamp says when exactly, once the
+        // difference between its clock and ours is known — which this very bracket
+        // narrows down: (timestamp − our time at the later reply) ≤ skew < (timestamp −
+        // our time at the earlier one).
+        const from = Math.max(w.unchangedAt, w.commandAt);
+        const to = Math.max(pb.sampledAt, w.commandAt);
+        const pinned = pb.sampledAt - w.unchangedAt <= MAX_GAP_MS;
+        let heardAt = (from + to) / 2;
+        if (pinned) {
+          const lo = pb.stateAt - wallAt(to);
+          const hi = pb.stateAt - wallAt(from);
+          const both = skew ? { lo: Math.max(skew.lo, lo), hi: Math.min(skew.hi, hi) } : { lo, hi };
+          skew = both.lo <= both.hi ? both : { lo, hi }; // clocks drifted apart: start again
+          const byStamp = pb.stateAt - (skew.lo + skew.hi) / 2; // our wall-clock time of the arrival
+          heardAt = Math.min(to, Math.max(from, to - (wallAt(to) - byStamp)));
+        }
         const lateMs = Math.round(Math.max(0, heardAt - w.commandAt));
-        const pinned = pb.sampledAt - w.unchangedAt <= MAX_GAP_MS && lateMs <= MAX_LATENCY_MS;
+        const usable = pinned && lateMs <= MAX_LATENCY_MS;
         note(e, {
           answered: true,
           shiftMs: Math.round(pb.progressMs - pb.sampledAt - w.origin), // how far Spotify's position moved
-          lateMs: pinned ? lateMs : null, // how late this report was (null: couldn't be timed)
+          lateMs: usable ? lateMs : null, // how late this report was (null: couldn't be timed)
+          answers: (e.answers || 0) + 1,
+          tries: 0,
         });
-        if (pinned) onAnswer(pb, lateMs);
+        if (usable) onAnswer(pb, lateMs);
+        timer = schedule(() => nudge(w.track, e), repeatMs);
       } else if (pb.sampledAt - w.commandAt > watchMs) {
         // No answer. The player sometimes ignores one: ask again, a few times at most.
         watching = null;
         if (e.tries < MAX_SENDS) timer = schedule(() => nudge(w.track, e), 0);
-        else note(e, { answered: false });
+        else {
+          if (!e.answers) note(e, { answered: false });
+          note(e, { tries: 0, unanswered: (e.unanswered || 0) + 1 });
+          timer = schedule(() => nudge(w.track, e), repeatMs);
+        }
       } else {
         w.unchangedAt = pb.sampledAt;
       }

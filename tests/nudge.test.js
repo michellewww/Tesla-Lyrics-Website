@@ -6,6 +6,7 @@ import { createSpotify } from '../public/js/spotify.js';
 import { fakeFetch, jsonResponse, memoryStorage } from './helpers.js';
 
 const TRACK = { id: 't1', name: 'Song' };
+const WALL = 1_700_000_000_000;
 
 // `modes` is what Spotify says when the nudge reads the playback state: by default the
 // song at 2000 ms as of local time 1000 (so its timeline's origin is 1000).
@@ -27,7 +28,7 @@ function setup({ modes = { trackId: 't1', isPlaying: true, repeat: 'context', st
     player,
     storage,
     now: () => t,
-    wallClock: () => 1_700_000_000_000,
+    wallClock: () => WALL + t, // this device's clock
     schedule: (fn) => ((run = fn), 1),
     cancel: () => (run = null),
     onSent: () => noted.push(t),
@@ -119,9 +120,80 @@ test('with no answer in nine seconds the player is asked again, three times at m
   }
   assert.equal(h.sent.length, 3);
   h.t = 31_000;
-  h.nudger.report(reply({ sampledAt: h.t })); // still nothing: give up
+  h.nudger.report(reply({ sampledAt: h.t })); // still nothing: give up for now
   const [song] = h.nudger.summary().songs;
-  assert.deepEqual([h.pending(), song.tries, song.answered, h.nudger.waiting()], [false, 3, false, false]);
+  assert.deepEqual([song.answered, song.unanswered, h.nudger.waiting()], [false, 1, false]);
+  // ...and try again later in the song.
+  assert.equal(h.pending(), true);
+  h.t = 56_000;
+  await h.fire();
+  assert.equal(h.sent.length, 4);
+});
+
+test('the player is asked again every so often, which also brings news of a song change Spotify missed', async () => {
+  const h = setup();
+  h.nudger.trackStarted(TRACK);
+  h.t = 1000;
+  await h.fire();
+  h.t = 1500;
+  h.nudger.report(reply({ sampledAt: 1500 }));
+  h.t = 2500;
+  h.nudger.report(reply({ sampledAt: 2500, stateAt: 222 }));
+  assert.equal(h.pending(), true); // the next request is lined up for later
+  assert.equal(h.sent.length, 1);
+  h.modes = { ...h.modes, stateAt: 222, progressMs: 28_000, sampledAt: 27_000 };
+  h.t = 27_500;
+  await h.fire();
+  assert.equal(h.sent.length, 2);
+  // The player answers: it has been on another song all along. Watching ends quietly.
+  h.t = 28_500;
+  h.nudger.report(reply({ track: { id: 'other' }, sampledAt: 28_500, stateAt: 333 }));
+  assert.equal(h.nudger.waiting(), false);
+  assert.equal(h.nudger.summary().songs[0].answers, 1);
+});
+
+test("Spotify's own timestamp pins the arrival down once its clock is known from earlier answers", async () => {
+  const h = setup();
+  const SKEW = 4321; // Spotify's clock is 4.321 s ahead of this device's
+  const stamp = (arrivedAt) => WALL + arrivedAt + SKEW;
+  const round = async (sendAt, arriveAt, pollPhase) => {
+    h.modes = { ...h.modes, stateAt: h.lastStamp ?? 111, progressMs: 2000 + sendAt, sampledAt: sendAt };
+    h.t = sendAt;
+    await h.fire(); // the player has it at sendAt + 250
+    let seen = null;
+    for (let t = sendAt + pollPhase; seen === null; t += 1000) {
+      h.t = t;
+      const arrived = t >= arriveAt;
+      h.nudger.report(reply({ sampledAt: t, stateAt: arrived ? stamp(arriveAt) : h.modes.stateAt }));
+      if (arrived) seen = t;
+    }
+    h.lastStamp = stamp(arriveAt);
+    return h.answers[h.answers.length - 1].lateMs;
+  };
+  h.nudger.trackStarted(TRACK);
+  // First answer: arrives 3.25 s after the player got the request, seen by a poll 0.9 s later.
+  const first = await round(1000, 1000 + 250 + 3250, 400);
+  assert.ok(Math.abs(first - 3250) <= 500, String(first)); // only bracketed by two polls 1 s apart
+  // Two more. The second arrives just before a poll (the first arrived just after one),
+  // so together they pin the clock difference down to a fraction of the poll interval.
+  await round(30_000, 30_000 + 250 + 1600, 900);
+  const third = await round(60_000, 60_000 + 250 + 2000, 200);
+  assert.ok(Math.abs(third - 2000) <= 120, String(third));
+});
+
+test('an answer the lyrics already agree with does not move them', () => {
+  let t = 0;
+  const sync = new PlaybackSync({ now: () => t });
+  sync.report({ trackId: 'a', progressMs: 20_000, sampledAt: 0, isPlaying: true, durationMs: 300_000 });
+  t = 5000;
+  sync.applyAnswer({ progressMs: 22_000, sampledAt: 5000 }, 3000); // the song is at 25.0 s
+  assert.equal(sync.position(), 25_000);
+  t = 30_000;
+  sync.applyAnswer({ progressMs: 49_700, sampledAt: 30_000 }, 600); // says 50.3 s: same thing, within timing error
+  assert.equal(sync.position(), 50_000);
+  t = 55_000;
+  sync.applyAnswer({ progressMs: 73_000, sampledAt: 55_000 }, 500); // says 73.5 s, not 75: really elsewhere
+  assert.equal(sync.position(), 73_500);
 });
 
 test('a failed request is retried, and the failure is logged', async () => {

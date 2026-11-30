@@ -206,7 +206,9 @@ The app is built for the car's Chromium-based browser:
     car: from 0.2 s to about 4 s), and Spotify counts the position from when it heard. Shortly after each song
     starts the app sends a command that changes nothing ("set repeat mode" to what it already is). The car gets it
     at once and reports where it is; the time until Spotify's state is refreshed is how late that report was, and
-    is added to the lyrics (`public/js/nudge.js`). Later reports then only change how much is added;
+    is added to the lyrics (`public/js/nudge.js`). Later reports then only change how much is added. It asks again
+    about every 25 s while a song plays, which also brings news of a song change the car never got through to
+    Spotify;
   - **Sync lyrics now** (⚙️ → Debug info): pauses for about two seconds, reads the exact position the car stopped
     at, and runs the lyrics from there. Tapping a lyric line also leaves the lyrics exactly on the song;
   - replies that took seconds to arrive (slow network, busy page) are left out of the buffer;

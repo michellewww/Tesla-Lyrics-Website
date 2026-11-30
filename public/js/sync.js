@@ -60,6 +60,7 @@ const MIN_USUAL_MS = 300; // a usual delay smaller than this is treated as none
 const OWN_MS = 15_000; // a change this soon after our own command is ours
 const NUDGE_WINDOW_MS = 10_000; // a change this soon after a nudge is the player re-reporting
 const MAX_HOLD_MS = 8000; // a re-report can be this much later than the last; more is a real rewind
+const ANSWER_TOLERANCE_MS = 700; // how well a timed answer places the song
 const COMMAND_MS = 400; // roughly how long a command from this page takes to act on the player
 
 export class PlaybackSync {
@@ -177,7 +178,12 @@ export class PlaybackSync {
     if (this.pendingSeek || !this.sp.playing) return;
     const before = this.clock.position(sampledAt);
     this.buffer = [originOf(progressMs, sampledAt, true)];
-    this.offset = Math.min(MAX_HOLD_MS, Math.max(0, latencyMs));
+    let late = Math.min(MAX_HOLD_MS, Math.max(0, latencyMs));
+    // The song's position is already known and this answer agrees with it to within what
+    // timing an answer can tell: leave the lyrics where they are rather than nudging them
+    // a fraction of a second every time the player is asked.
+    if (this.exact && Math.abs(progressMs + late - before) < ANSWER_TOLERANCE_MS) late = Math.max(0, before - progressMs);
+    this.offset = late;
     this.exact = true;
     this.#follow(progressMs, sampledAt, true);
     this.steps.push({ deltaMs: Math.round(this.clock.position(sampledAt) - before), atMs: Math.round(this.clock.position(sampledAt)), lateMs: Math.round(this.offset) });

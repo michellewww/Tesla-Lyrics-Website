@@ -380,9 +380,6 @@ function nextDelay() {
   if (document.hidden) return pollMs.hidden;
   if (!state.track) return pollMs.idle;
   if (!state.isPlaying) return pollMs.paused;
-  // Waiting for the player to answer a nudge: poll faster for a few seconds, so the
-  // moment the answer arrives (and so how late it was) is pinned down well.
-  if (state.nudger?.waiting()) return 400;
   // Poll just after the song should end so the next song's lyrics show up promptly.
   return Math.max(500, Math.min(pollMs.playing, clock.remaining() + 400));
 }
