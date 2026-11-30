@@ -28,11 +28,15 @@
 //     After a command from this page (seek, skip, play) Spotify set the timeline itself,
 //     so nothing is added until the player reports again.
 //   - Each report from the player reaches Spotify with its own delay (a fraction of a
-//     second to several seconds), so Spotify's position is never ahead of the sound, only
-//     behind by that report's delay. nudge.js makes the player report again a few times
-//     per song. A re-report that puts Spotify's position *further back* just arrived
-//     later than the one before, so the lyrics keep the more advanced position; one that
-//     moves it forward is followed. The lyrics thus settle on the best of several reports.
+//     second to several seconds), and Spotify counts the position from when it heard. So
+//     its position is never ahead of the sound, only behind by that report's delay.
+//     nudge.js makes the player report on request, and times how long the answer took:
+//     that is exactly how late that report is, and it is added to the lyrics
+//     (applyAnswer). From then on the song's real position is known, and later reports
+//     that put Spotify's position elsewhere only change how much is added.
+//   - The same after a command from this page (a tapped line, play, the Sync button): the
+//     page knows where the song was put and when, so the player's late confirmation of
+//     it does not pull the lyrics back.
 //   - Replies that took seconds to arrive say what is playing but not precisely where, so
 //     they are not buffered (unless every reply is like that).
 //   - A tapped line is held until Spotify's timeline moves there.
@@ -55,7 +59,8 @@ const LATE_CHANGE_MS = 1500; // a change this much slower than usual was heard a
 const MIN_USUAL_MS = 300; // a usual delay smaller than this is treated as none
 const OWN_MS = 15_000; // a change this soon after our own command is ours
 const NUDGE_WINDOW_MS = 10_000; // a change this soon after a nudge is the player re-reporting
-const MAX_HOLD_MS = 4000; // a re-report can be this much later than the last; more is a real rewind
+const MAX_HOLD_MS = 8000; // a re-report can be this much later than the last; more is a real rewind
+const COMMAND_MS = 400; // roughly how long a command from this page takes to act on the player
 
 export class PlaybackSync {
   /**
@@ -71,6 +76,7 @@ export class PlaybackSync {
     this.offset = 0; // ms the song really is ahead of Spotify's timeline (late start)
     this.playerDelay = Math.max(0, Number(playerDelay) || 0); // steady lateness of the player's reports, ms
     this.serverSet = false; // the timeline was set by a command from this page, not a player report
+    this.exact = false; // the song's real position is known (a timed answer, or our own command)
     this.buffer = []; // recent samples of Spotify's timeline, as origins (position − time)
     this.fresh = false; // Spotify's timeline has caught up with the player on this song
     this.start = null; // how the current song's start was seen
@@ -122,7 +128,7 @@ export class PlaybackSync {
       lyricsMs: this.clock.position(at),
       addedMs: this.#added(),
       playerDelayMs: this.playerDelay,
-      setBy: this.serverSet ? 'this app' : 'player',
+      setBy: this.exact ? 'timed answer' : this.serverSet ? 'this app' : 'player',
       residualsMs: this.buffer.map((o) => Math.round(o - current)),
       steps: this.steps,
       changeMs: this.start?.changeMs ?? null,
@@ -162,6 +168,37 @@ export class PlaybackSync {
     this.nudgedAt = this.now();
   }
 
+  /**
+   * The player answered a request to report (nudge.js), and the answer took `latencyMs`
+   * to reach Spotify — which counts the position from when it heard. So the song is that
+   * far ahead of what this reply says. `reply`: { progressMs, sampledAt }.
+   */
+  applyAnswer({ progressMs, sampledAt }, latencyMs) {
+    if (this.pendingSeek || !this.sp.playing) return;
+    const before = this.clock.position(sampledAt);
+    this.buffer = [originOf(progressMs, sampledAt, true)];
+    this.offset = Math.min(MAX_HOLD_MS, Math.max(0, latencyMs));
+    this.exact = true;
+    this.#follow(progressMs, sampledAt, true);
+    this.steps.push({ deltaMs: Math.round(this.clock.position(sampledAt) - before), atMs: Math.round(this.clock.position(sampledAt)), lateMs: Math.round(this.offset) });
+    if (this.steps.length > 5) this.steps.shift();
+  }
+
+  /**
+   * This page put the song at `positionMs` with a command sent at `at` (the Sync button
+   * resuming from an exact paused position): the lyrics run from there.
+   */
+  anchor(positionMs, at) {
+    this.pendingSeek = null;
+    this.touchedAt = this.nudgedAt = this.now();
+    this.sp = { ms: positionMs, at: at + COMMAND_MS, playing: true };
+    this.offset = 0;
+    this.buffer = [];
+    this.exact = true;
+    this.serverSet = true;
+    this.#apply();
+  }
+
   /** The user tapped a line: show it now and hold it until Spotify confirms. */
   seek(ms) {
     const at = this.now();
@@ -169,6 +206,7 @@ export class PlaybackSync {
     // Where Spotify's (not yet updated) timeline will keep pointing until the seek lands.
     const from = this.#spotifyAt(at);
     const wasPlaying = this.clock.playing;
+    this.exact = false;
     this.clock.seek(ms);
     this.pendingSeek = { target: Math.max(0, ms), at, from, wasPlaying, other: null };
     return this.pendingSeek;
@@ -185,10 +223,15 @@ export class PlaybackSync {
   setPlaying(playing) {
     const at = this.now();
     this.touchedAt = at;
-    this.sp = { ms: this.#spotifyAt(at), at, playing };
+    // Carry on from where the lyrics are (with whatever was being added), as our own doing.
+    const lyricsAt = this.#spotifyAt(at) + this.#added();
+    this.sp = { ms: lyricsAt, at, playing };
+    this.offset = 0;
     this.buffer = [];
     this.clock.setPlaying(playing);
     this.serverSet = true;
+    this.exact = playing; // resumed from here: the player's late confirmation changes nothing
+    this.nudgedAt = at;
   }
 
   /** Spotify has nothing playing. */
@@ -225,6 +268,7 @@ export class PlaybackSync {
       this.offset = 0;
       this.fresh = false;
       this.buffer = [];
+      this.exact = false;
       this.serverSet = this.#touchedRecently();
       if (!isPlaying || precise) this.#follow(progressMs, at, isPlaying);
       else this.#follow(this.#spotifyAt(at), at, true); // resumed, place unknown: carry on from here
@@ -288,13 +332,20 @@ export class PlaybackSync {
     const slack = JUMP_MS + uncertaintyMs;
     const wanted = ps.target + (isPlaying ? elapsed : 0);
     // Spotify's timeline is where the player is now: settle on it.
-    const settle = () => {
+    const settle = (landed = false) => {
       this.pendingSeek = null;
       this.offset = 0;
       this.fresh = true;
       this.serverSet = true;
       if (!isPlaying || precise) {
         this.buffer = precise ? [originOf(progressMs, at, isPlaying)] : [];
+        // The page knows where it put the song and when. If this reply is already the
+        // player's late confirmation, Spotify's position is behind that: make it up.
+        if (landed && isPlaying) {
+          this.offset = Math.min(MAX_HOLD_MS, Math.max(0, wanted - COMMAND_MS - progressMs));
+          this.exact = true;
+          this.nudgedAt = this.now();
+        }
         this.#follow(progressMs, at, isPlaying);
       } else {
         // An imprecise reply can't place the position: keep the tapped line running.
@@ -307,7 +358,7 @@ export class PlaybackSync {
       if (isPlaying !== this.clock.playing) this.clock.setPlaying(isPlaying);
     };
 
-    if (progressMs >= ps.target - slack && progressMs <= wanted + slack) return settle(); // the seek landed (maybe late)
+    if (progressMs >= ps.target - slack && progressMs <= wanted + slack) return settle(true); // the seek landed
     if (this.now() - ps.at < SEEK_HOLD_MS) {
       const stale = Math.abs(progressMs - (ps.from + (ps.wasPlaying ? elapsed : 0))) < slack;
       if (stale || !precise) return followPlayState();
@@ -340,6 +391,8 @@ export class PlaybackSync {
     this.impreciseRun = 0;
     this.steps = [];
     this.serverSet = own;
+    this.exact = false;
+    if (own) this.nudgedAt = this.now(); // the player's confirmation of our skip comes late
     this.fresh = own; // our own command reaches Spotify's servers first
     this.buffer = precise ? [originOf(progressMs, at, isPlaying)] : [];
     this.clock.trackId = trackId;
@@ -382,7 +435,9 @@ export class PlaybackSync {
 
   /** Was the player asked to report again a moment ago (and is this its timeline)? */
   #reReporting() {
-    return this.sp.playing && !this.pendingSeek && this.nudgedAt !== null && this.now() - this.nudgedAt < NUDGE_WINDOW_MS;
+    if (!this.sp.playing || this.pendingSeek) return false;
+    // Once the song's real position is known, any later report only says how late it was.
+    return this.exact || (this.nudgedAt !== null && this.now() - this.nudgedAt < NUDGE_WINDOW_MS);
   }
 
   /**
@@ -415,6 +470,7 @@ export class PlaybackSync {
     }
     this.steps.push({ deltaMs: Math.round(delta), atMs: Math.round(this.clock.position(at)), droppedMs: Math.round(this.offset) });
     this.serverSet = this.#touchedRecently();
+    this.exact = false;
     if (this.steps.length > 5) this.steps.shift();
     this.offset = 0;
     this.#moveTo(origin, at);
@@ -449,7 +505,7 @@ export class PlaybackSync {
 
   /** What the lyrics add to Spotify's timeline right now. A paused position is exact. */
   #added() {
-    return this.offset + (this.sp.playing && !this.serverSet ? this.playerDelay : 0);
+    return this.offset + (this.sp.playing && !this.serverSet && !this.exact ? this.playerDelay : 0);
   }
 
   /** The lyrics follow Spotify's timeline plus what is known about its lateness. */

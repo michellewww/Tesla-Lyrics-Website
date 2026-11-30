@@ -66,17 +66,7 @@ const HAS_CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=
 const KEY_LATE_STARTS = 'sync:report_delays'; // (the older 'sync:late_starts' held inflated values)
 const KEY_CHANGE_TIMES = 'sync:change_times';
 const KEY_PLAYER_DELAYS = 'sync:player_delays';
-// How far Spotify's position runs behind this player, as measured from the Debug section:
-// the middle of the last few measurements, ignored if implausible.
-function playerDelayFrom(list) {
-  const sane = list.filter((v) => Number.isFinite(v));
-  if (!sane.length) return 0;
-  const sorted = [...sane].sort((a, b) => a - b);
-  const mid = sorted[(sorted.length - 1) >> 1];
-  return mid >= 300 && mid <= 6000 ? mid : 0;
-}
 const clock = new PlaybackSync({
-  playerDelay: DEMO ? 0 : playerDelayFrom(readTimes(KEY_PLAYER_DELAYS)),
   lateStarts: DEMO ? [] : readTimes(KEY_LATE_STARTS),
   onLateStart: (list) => !DEMO && storage.setItem(KEY_LATE_STARTS, JSON.stringify(list)),
   changeTimes: DEMO ? [] : readTimes(KEY_CHANGE_TIMES),
@@ -162,7 +152,7 @@ async function boot() {
     state.player = demo.player;
     // ?nudge tries the re-report experiment against the demo's simulated car.
     if (new URLSearchParams(location.search).has('nudge')) {
-      state.nudger = createNudger({ player: state.player, storage: null, onSent: () => clock.noteNudge() });
+      state.nudger = createNudger({ player: state.player, storage: null, onSent: () => clock.noteNudge(), onAnswer: (pb, lateMs) => clock.applyAnswer(pb, lateMs) });
     }
     state.lyricsProvider = demo.lyrics;
     document.body.classList.add('is-demo');
@@ -201,7 +191,7 @@ async function boot() {
   }
 
   state.player = createSpotify({ auth: state.auth });
-  state.nudger = createNudger({ player: state.player, storage, onSent: () => clock.noteNudge() });
+  state.nudger = createNudger({ player: state.player, storage, onSent: () => clock.noteNudge(), onAnswer: (pb, lateMs) => clock.applyAnswer(pb, lateMs) });
   // Other lyric sources, in order: QQ Music (your own relay, if set), then NetEase.
   const others = [
     CONFIG.lyricsRelay && createQQLyrics({ relay: CONFIG.lyricsRelay }),
@@ -390,6 +380,9 @@ function nextDelay() {
   if (document.hidden) return pollMs.hidden;
   if (!state.track) return pollMs.idle;
   if (!state.isPlaying) return pollMs.paused;
+  // Waiting for the player to answer a nudge: poll faster for a few seconds, so the
+  // moment the answer arrives (and so how late it was) is pinned down well.
+  if (state.nudger?.waiting()) return 400;
   // Poll just after the song should end so the next song's lyrics show up promptly.
   return Math.max(500, Math.min(pollMs.playing, clock.remaining() + 400));
 }
@@ -423,7 +416,7 @@ function applyPlayback(pb) {
       durationMs: track.durationMs,
     });
     // Experiment (nudge.js): ask the player to report afresh after each song change.
-    if (changed && pb.isPlaying) state.nudger?.trackStarted(track, pb, { changeMs: clock.start?.changeMs ?? null, addedMs: clock.offset });
+    if (changed && pb.isPlaying) state.nudger?.trackStarted(track, { changeMs: clock.start?.changeMs ?? null, addedMs: clock.offset });
     else state.nudger?.report(pb);
   } else {
     clock.stop();
@@ -1001,13 +994,7 @@ function bindUi() {
     els.menu.showModal();
   });
   $('check-connection')?.addEventListener('click', checkConnection);
-  $('measure-delay')?.addEventListener('click', measurePlayerDelay);
-  $('reset-delay')?.addEventListener('click', () => {
-    storage.removeItem(KEY_PLAYER_DELAYS);
-    clock.setPlayerDelay(0);
-    toast(t('toast.delayReset'));
-    renderDebug();
-  });
+  $('measure-delay')?.addEventListener('click', syncNow);
   // Debug readout: refreshed every second while it is open.
   let debugTimer = null;
   $('debug')?.addEventListener('toggle', (e) => {
@@ -1118,17 +1105,17 @@ function renderAccount() {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * Measure how far Spotify's position runs behind the player. Pause from here: the player
- * stops where the song really is and reports that exact position, while Spotify's own
- * timeline says where it believed the song was when the pause was sent. The difference is
- * the lateness of the player's reports (plus the moment the pause took to reach it).
+ * Sync now: put the lyrics exactly on the song. Pause from here: the player stops and
+ * reports the exact position it stopped at (a paused position can't be late). Resume, and
+ * the lyrics run from that position from the moment the resume was sent. It also shows
+ * how far behind Spotify's position was (the lateness of the player's last report).
  */
-async function measurePlayerDelay() {
+async function syncNow() {
   if (measuring) return;
   if (!state.player || !state.track || !state.isPlaying || DEMO) return toast(t('toast.measureNeedsPlaying'));
   measuring = true;
   const trackId = state.track.id;
-  // No polls while measuring: they would see the pause and move the timeline.
+  // No polls meanwhile: they would see the pause and move the timeline.
   state.pollSeq++;
   clearTimeout(state.pollTimer);
   let paused = false;
@@ -1146,14 +1133,15 @@ async function measurePlayerDelay() {
     }
     if (!pb || pb.isPlaying) throw new Error('the player did not pause');
     const measured = Math.round(pb.progressMs - expected);
+    const resumeSent = performance.now();
     await state.player.play();
     paused = false;
+    clock.anchor(pb.progressMs, (resumeSent + performance.now()) / 2);
+    state.isPlaying = true;
     const list = [...readTimes(KEY_PLAYER_DELAYS), measured].filter((v) => Number.isFinite(v)).slice(-5);
     storage.setItem(KEY_PLAYER_DELAYS, JSON.stringify(list));
-    const applied = playerDelayFrom(list);
-    clock.setPlayerDelay(applied);
     stats.lastMeasure = { at: Date.now(), measured };
-    toast(t('toast.measured', { secs: (measured / 1000).toFixed(1), applied: (applied / 1000).toFixed(1) }), 5000);
+    toast(t('toast.measured', { secs: (measured / 1000).toFixed(1) }), 5000);
   } catch (e) {
     if (e instanceof AuthRequiredError) return showLogin(t('err.sessionEnded'));
     stats.lastMeasure = { at: Date.now(), error: String(e?.message || e).slice(0, 60) };
@@ -1189,19 +1177,19 @@ function renderDebug() {
   const lines = [
     `v${version.slice(0, 7)} · ${isTeslaBrowser() ? 'Tesla' : 'other'}${DEMO ? ' · demo' : ''} · ${state.track ? state.track.name.slice(0, 24) : 'no song'} · ${state.isPlaying ? 'playing' : 'paused'} · ${lyricsFrom}`,
     `Lyrics ${clockTime(d.lyricsMs)} = Spotify ${clockTime(Math.max(0, d.spotifyMs))} ${sec(d.addedMs, true)} · set by ${d.setBy}${d.holdingSeek ? ' · holding tap' : ''}${settings.offsetMs ? ` · offset setting ${sec(settings.offsetMs, true)}` : ''}`,
-    `Replies ${list(d.residualsMs, true)} · took ${pb?.uncertaintyMs != null ? Math.round(pb.uncertaintyMs * 2) : '–'} ms · slow ${d.ignoredReplies} · stamp ${sec(state.nudger?.stampGap(pb) ?? null)}`,
-    `Song ${d.startedByPlayer ? 'started on player' : 'first seen/started here'} · change ${sec(d.changeMs)} · fixes ${d.steps.length ? d.steps.map((x) => `${sec(x.deltaMs, true)}@${clockTime(x.atMs)}${x.kept ? '(kept)' : ''}`).join(' ') : 'none'}`,
-    `Player delay ${sec(d.playerDelayMs)} [${list(readTimes(KEY_PLAYER_DELAYS))}]${stats.lastMeasure?.error ? ` failed: ${stats.lastMeasure.error}` : ''} · change ${sec(d.usualChangeMs)} [${list(d.changeTimes)}] · skip ${sec(d.usualLateStartMs)} [${list(d.lateStarts)}]`,
+    `Replies ${list(d.residualsMs, true)} · took ${pb?.uncertaintyMs != null ? Math.round(pb.uncertaintyMs * 2) : '–'} ms · slow ${d.ignoredReplies}`,
+    `Song ${d.startedByPlayer ? 'started on player' : 'first seen/started here'} · change ${sec(d.changeMs)} · moves ${d.steps.length ? d.steps.map((x) => `${sec(x.deltaMs, true)}@${clockTime(x.atMs)}${x.kept ? '(kept)' : ''}${x.lateMs != null ? `(report ${sec(x.lateMs)} late)` : ''}`).join(' ') : 'none'}`,
+    `Sync button found Spotify behind by [${list(readTimes(KEY_PLAYER_DELAYS))}]${stats.lastMeasure?.error ? ` failed: ${stats.lastMeasure.error}` : ''} · usual change ${sec(d.usualChangeMs)} [${list(d.changeTimes)}]`,
     `Polls ${stats.polls} ok / ${stats.failed} failed / ${stats.limited} limited${stats.lastError ? ` (${stats.lastError})` : ''} · control ${control}`,
-    n ? `Nudge songs ${n.sent} · answered ${n.answered} · moved forward ${n.forward} / back ${n.back}${n.failed ? ` · failed ${n.failed}` : ''}` : 'Nudge off',
+    n ? `Nudge songs ${n.sent} · answered ${n.answered} · timed ${n.timed} · reports were late by [${list(n.lateMs)}]${n.failed ? ` · failed ${n.failed}` : ''}` : 'Nudge off',
     // Shown only when the car's browser isn't recognised, so the detection can be fixed.
-    isTeslaBrowser() ? null : `UA ${navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 150)}`,
+    isTeslaBrowser() ? null : `UA ${navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 110)} · touch ${navigator.maxTouchPoints ?? '?'} · ${screen.width}x${screen.height}`,
   ];
   if (n?.songs.length) {
-    lines.push('Songs: change · added at start · nudge answers (s)');
+    lines.push('Songs: change · added at start · answer: Spotify moved, report was late by');
     for (const e of n.songs.slice(0, 4)) {
-      const nudge = e.shifts.length ? list(e.shifts, true) : e.error ? 'failed' : !e.sent ? 'not sent' : e.answered === false ? 'no answer' : 'waiting';
-      lines.push(`${e.track.slice(0, 16).padEnd(16)} ${sec(e.changeMs)} · ${sec(e.addedMs, true)} · ${nudge}${e.tries > e.shifts.length ? ` (${e.tries} sent)` : ''}`);
+      const answer = e.answered ? `${sec(e.shiftMs, true)}, ${e.lateMs == null ? 'not timed' : sec(e.lateMs)}` : e.error ? 'failed' : !e.sent ? 'not sent' : e.answered === false ? 'no answer' : 'waiting';
+      lines.push(`${e.track.slice(0, 16).padEnd(16)} ${sec(e.changeMs)} · ${sec(e.addedMs, true)} · ${answer}${e.tries > 1 ? ` (${e.tries} sent)` : ''}`);
     }
   }
   box.textContent = lines.filter((l) => l !== null).join('\n');

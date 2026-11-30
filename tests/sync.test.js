@@ -189,21 +189,28 @@ test('a song that repeats after reaching its end is followed', () => {
   assert.ok(Math.abs(h.sync.position() - 5000) < 300, String(h.sync.position()));
 });
 
-test('a seek the car applies late is recognised instead of held for 20 s', () => {
+test('a seek Spotify confirms late is recognised, and the lyrics stay where the tap put them', () => {
   const h = harness();
   for (let i = 0; i <= 5; i++) {
     h.t = i * 1000;
     h.report({ trackId: 'a', progressMs: 20_000 + h.t });
   }
-  h.sync.seek(90_000); // tap at t = 5 s; the car seeks at t = 8 s
+  h.sync.seek(90_000); // tap at t = 5 s; the car seeks at once but its report takes 3 s
   for (let i = 6; i <= 8; i++) {
     h.t = i * 1000;
     h.report({ trackId: 'a', progressMs: 20_000 + h.t });
   }
   h.t = 9000;
-  h.report({ trackId: 'a', progressMs: 91_000 });
-  assert.ok(Math.abs(h.sync.position() - 91_000) < 300, String(h.sync.position()));
+  h.report({ trackId: 'a', progressMs: 91_000 }); // Spotify counts from when it heard (t = 8 s)
+  // The song is really at 90 s + 4 s since the tap, less the moment the command took.
+  assert.ok(Math.abs(h.sync.position() - 93_600) < 300, String(h.sync.position()));
   assert.equal(h.sync.pendingSeek, null);
+  // Spotify's position stays 3 s behind for the rest of the song: the lyrics don't drop back.
+  for (let i = 10; i <= 40; i++) {
+    h.t = i * 1000;
+    h.report({ trackId: 'a', progressMs: 82_000 + h.t });
+  }
+  assert.ok(Math.abs(h.sync.position() - (84_600 + h.t)) < 300, String(h.sync.position()));
 });
 
 test('a seek on the car during a pending web seek is followed', () => {

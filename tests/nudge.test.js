@@ -13,6 +13,7 @@ function setup({ modes = { trackId: 't1', isPlaying: true, repeat: 'context', st
   let t = 0;
   const sent = [];
   const noted = [];
+  const answers = [];
   let run = null;
   const h = { modes };
   const player = {
@@ -30,10 +31,12 @@ function setup({ modes = { trackId: 't1', isPlaying: true, repeat: 'context', st
     schedule: (fn) => ((run = fn), 1),
     cancel: () => (run = null),
     onSent: () => noted.push(t),
+    onAnswer: (pb, lateMs) => answers.push({ lateMs, progressMs: pb.progressMs }),
   });
   Object.assign(h, {
     sent,
     noted,
+    answers,
     storage,
     fire: () => {
       const fn = run;
@@ -66,75 +69,80 @@ test('nothing is sent when another song is playing by then, or playback is pause
   assert.deepEqual([other.sent, paused.sent], [[], []]);
 });
 
-test('three answers are collected per song, each logged with how far the position moved', async () => {
+test('an answer is timed from the request to the refreshed state, and reported with how late it was', async () => {
   const h = setup();
-  h.nudger.trackStarted(TRACK);
-  await h.fire();
-  h.t = 2000;
-  h.nudger.report(reply()); // same state: no answer yet
-  h.t = 3000;
-  h.nudger.report(reply({ progressMs: 3000, sampledAt: 3000, stateAt: 222 })); // 1 s further back
-  assert.equal(h.pending(), true); // a second request is lined up
-  h.modes = { ...h.modes, stateAt: 222, progressMs: 6000, sampledAt: 6000 }; // origin 0 now
-  h.t = 6000;
-  await h.fire();
-  h.t = 7000;
-  h.nudger.report(reply({ progressMs: 9500, sampledAt: 7000, stateAt: 333 })); // 2.5 s forward
-  h.modes = { ...h.modes, stateAt: 333, progressMs: 12_500, sampledAt: 10_000 };
-  h.t = 10_000;
-  await h.fire();
-  h.t = 11_000;
-  h.nudger.report(reply({ progressMs: 13_400, sampledAt: 11_000, stateAt: 444 })); // 0.1 s back
-  assert.equal(h.pending(), false); // three is enough
+  h.nudger.trackStarted(TRACK, { changeMs: 900, addedMs: 0 });
+  h.t = 1000;
+  await h.fire(); // request sent at t = 1000; the player has it by 1250
+  assert.equal(h.nudger.waiting(), true);
+  for (const t of [1400, 1800, 2200, 2600, 3000, 3400, 3800, 4200]) {
+    h.t = t;
+    h.nudger.report(reply({ progressMs: 2000 + t - 1000, sampledAt: t })); // no change yet
+  }
+  h.t = 4600;
+  // The refreshed state: Spotify's position is now 1 s further back than before.
+  h.nudger.report(reply({ progressMs: 2000 + 3600 - 1000, sampledAt: 4600, stateAt: 222 }));
+  assert.equal(h.nudger.waiting(), false);
+  const [song] = h.nudger.summary().songs;
+  // Heard between 4200 and 4600 (so ~4400), asked at 1250: the report was ~3.15 s late.
+  assert.deepEqual([song.answered, song.shiftMs, song.lateMs, song.changeMs], [true, -1000, 3150, 900]);
+  assert.deepEqual(h.answers, [{ lateMs: 3150, progressMs: 4600 }]);
   const s = h.nudger.summary();
-  assert.deepEqual(s.songs[0].shifts, [-1000, 2500, -100]);
-  assert.deepEqual([s.sent, s.answered, s.forward, s.back], [1, 1, 1, 1]);
-  assert.deepEqual(h.sent.length, 3);
+  assert.deepEqual([s.sent, s.answered, s.timed, s.lateMs], [1, 1, 1, [3150]]);
   assert.equal(JSON.parse(h.storage.getItem('sync:nudges')).length, 1); // one entry per song
 });
 
-test('with no answer the player is asked again, up to five times in all', async () => {
+test('an answer that cannot be pinned down between two close replies is logged but not used', async () => {
+  const h = setup();
+  h.nudger.trackStarted(TRACK);
+  h.t = 1000;
+  await h.fire();
+  h.t = 1400;
+  h.nudger.report(reply({ sampledAt: 1400 }));
+  h.t = 5000; // replies stalled for 3.6 s: the answer came some time in between
+  h.nudger.report(reply({ progressMs: 6000, sampledAt: 5000, stateAt: 222 }));
+  const [song] = h.nudger.summary().songs;
+  assert.deepEqual([song.answered, song.lateMs], [true, null]);
+  assert.deepEqual(h.answers, []);
+});
+
+test('with no answer in nine seconds the player is asked again, three times at most', async () => {
   const h = setup();
   h.nudger.trackStarted(TRACK);
   await h.fire();
   h.t = 4000;
-  h.nudger.report(reply({ stateAt: 222, uncertaintyMs: 2000 })); // too slow a reply to judge by
-  for (let i = 1; i <= 4; i++) {
-    h.t = i * 6000;
-    h.nudger.report(reply()); // 5 s without an answer → ask again
+  h.nudger.report(reply({ sampledAt: 4000, stateAt: 222, uncertaintyMs: 2000 })); // too slow a reply to judge by
+  for (let i = 1; i <= 2; i++) {
+    h.t = i * 10_000;
+    h.nudger.report(reply({ sampledAt: h.t }));
     await h.fire();
   }
-  assert.equal(h.sent.length, 5);
-  h.t = 36_000;
-  h.nudger.report(reply()); // still nothing: give up
+  assert.equal(h.sent.length, 3);
+  h.t = 31_000;
+  h.nudger.report(reply({ sampledAt: h.t })); // still nothing: give up
   const [song] = h.nudger.summary().songs;
-  assert.deepEqual([h.pending(), song.tries, song.answered, song.shifts], [false, 5, false, []]);
+  assert.deepEqual([h.pending(), song.tries, song.answered, h.nudger.waiting()], [false, 3, false, false]);
 });
 
 test('a failed request is retried, and the failure is logged', async () => {
   const broken = setup({ fail: new Error('Failed to fetch') });
   broken.nudger.trackStarted(TRACK);
-  for (let i = 0; i < 6; i++) await broken.fire();
+  for (let i = 0; i < 5; i++) await broken.fire();
   const s = broken.nudger.summary();
-  assert.deepEqual([s.sent, s.failed, s.lastError, s.songs[0].tries], [0, 1, 'Failed to fetch', 5]);
+  assert.deepEqual([s.sent, s.failed, s.lastError, s.songs[0].tries], [0, 1, 'Failed to fetch', 3]);
 });
 
-test('entries saved by an earlier version are still read', () => {
-  const saved = memoryStorage({ 'sync:nudges': JSON.stringify([{ at: 1, track: 'Old', sent: true, answered: true, shiftMs: -1000 }, { at: 2, track: 'Older', sent: true, answered: false }]) });
+test('entries saved by earlier versions are still read', () => {
+  const saved = memoryStorage({
+    'sync:nudges': JSON.stringify([
+      { at: 1, track: 'Old', sent: true, answered: true, shiftMs: -1000 },
+      { at: 2, track: 'Newer', sent: true, answered: true, shifts: [200, 3300] },
+      { at: 3, track: 'None', sent: true, answered: false },
+    ]),
+  });
   const s = setup({ storage: saved }).nudger.summary();
-  assert.deepEqual([s.sent, s.answered, s.back, s.songs[1].shifts], [2, 1, 1, [-1000]]);
-});
-
-test('each song logs how it arrived: change time, what was added, and the timestamp gap', async () => {
-  const h = setup();
-  h.t = 5000; // local clock; the wall clock is fixed at 1_700_000_000_000
-  // Spotify says: 2 s into the song, measured 1 s ago, state last changed 9.5 s before now.
-  const pb = { track: { id: 't1' }, isPlaying: true, progressMs: 2000, sampledAt: 4000, stateAt: 1_700_000_000_000 - 9500 };
-  h.nudger.trackStarted(TRACK, pb, { changeMs: 5200, addedMs: 3700 });
-  const [song] = h.nudger.summary().songs;
-  assert.deepEqual([song.track, song.changeMs, song.addedMs, song.sent], ['Song', 5200, 3700, false]);
-  // By the position the song started 3 s ago; the timestamp says 9.5 s ago: 6.5 s apart.
-  assert.equal(song.stampMs, 6500);
+  assert.deepEqual([s.sent, s.answered, s.timed], [3, 2, 0]);
+  assert.deepEqual(s.songs.map((e) => e.shiftMs), [null, 3300, -1000]);
 });
 
 test('Spotify calls: playback modes are read and the repeat mode is set', async () => {
@@ -216,4 +224,46 @@ test('a real rewind is still followed: long after a nudge, or by more than a re-
   for (clock.t = 40_000; clock.t <= 42_000; clock.t += 1000) sync.report({ trackId: 'a', progressMs: 28_000 + clock.t, sampledAt: clock.t, isPlaying: true, durationMs: 300_000 });
   clock.t = 42_000;
   assert.equal(sync.position(), 70_000);
+});
+
+test('a timed answer puts the lyrics on the song: Spotify\'s position plus how late the report was', () => {
+  const clock = { t: 0 };
+  const sync = new PlaybackSync({ now: () => clock.t });
+  const truth = (t) => 20_000 + t;
+  const behind = () => Math.round(truth(clock.t) - sync.position());
+  let lateBy = 2000; // the song's first report reached Spotify 2 s late
+  const run = (from, to) => {
+    for (clock.t = from; clock.t <= to; clock.t += 1000) playing(sync, clock, 'a', truth, lateBy);
+    clock.t = to;
+  };
+  run(0, 3000);
+  assert.equal(behind(), 2000);
+  // The nudge's answer took 3.2 s: Spotify's position is now 3.2 s behind the song.
+  sync.noteNudge();
+  lateBy = 3200;
+  clock.t = 7000;
+  sync.applyAnswer({ progressMs: truth(clock.t) - lateBy, sampledAt: clock.t }, 3200);
+  assert.equal(behind(), 0);
+  run(8000, 60_000);
+  assert.equal(behind(), 0); // and they stay there while Spotify keeps reporting 3.2 s behind
+  // A later report from the player (say 0.5 s late) changes Spotify's position, not the lyrics.
+  lateBy = 500;
+  run(61_000, 70_000);
+  assert.equal(behind(), 0);
+  assert.equal(sync.debug().setBy, 'timed answer');
+});
+
+test('the Sync button anchors the lyrics on the exact paused position, whatever Spotify says after', () => {
+  const clock = { t: 0 };
+  const sync = new PlaybackSync({ now: () => clock.t });
+  for (clock.t = 0; clock.t <= 3000; clock.t += 1000) sync.report({ trackId: 'a', progressMs: 40_000 + clock.t, sampledAt: clock.t, isPlaying: true, durationMs: 300_000 });
+  // Paused from the page: the player stopped at 46.9 s. Resume sent at t = 5000.
+  clock.t = 5000;
+  sync.anchor(46_900, 5000);
+  clock.t = 6000;
+  assert.equal(sync.position(), 46_900 + 600); // running from the resume, less the command's moment
+  // The player's confirmation reaches Spotify 3 s late: its position falls 3 s behind.
+  for (clock.t = 7000; clock.t <= 30_000; clock.t += 1000) sync.report({ trackId: 'a', progressMs: 46_900 + (clock.t - 5000) - 3000, sampledAt: clock.t, isPlaying: true, durationMs: 300_000 });
+  clock.t = 30_000;
+  assert.ok(Math.abs(sync.position() - (46_900 + 25_000 - 400)) < 100, String(sync.position()));
 });

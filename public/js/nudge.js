@@ -1,23 +1,25 @@
-// Getting a better fix on where the song is, by making the player report more than once.
+// Finding out how late the player's reports are, by asking it to report and timing the answer.
 //
-// Spotify's servers only know what the playing device last reported, and each report
-// reaches them with its own delay: Spotify counts the position from when it *heard*, so
-// its position runs behind the sound by that report's delay — a fraction of a second, or
-// several seconds on a bad one. There is no way to ask Spotify to ask the device, but
-// every command goes Spotify → device, and the device then reports again. So a few times
-// at the start of each song this sends a command that changes nothing ("set repeat mode"
-// to what it already is). Each answer is another sample with another delay; sync.js keeps
-// the most advanced position among them (see noteNudge there), so a lucky quick report
-// fixes a song that started with a slow one, and a slow answer does no harm.
+// Spotify's servers only know what the playing device last reported. Each report reaches
+// them with its own delay — a fraction of a second, or several seconds — and Spotify
+// counts the position from when it *heard*, so its position runs behind the sound by that
+// report's delay. There is no way to ask Spotify to ask the device, but every command goes
+// Spotify → device, and the device then reports again. So shortly after each song starts
+// this sends a command that changes nothing ("set repeat mode" to what it already is) and
+// watches for Spotify's state to be refreshed. The command reaches the player at once,
+// the player reports where it is, and that report takes a while: the time from sending the
+// command to the refreshed state appearing is how late that report is. sync.js adds it to
+// the lyrics (applyAnswer).
 //
 // Every song's outcome is kept in a small log, shown in the Debug section of the settings.
 const KEY = 'sync:nudges';
 const KEEP = 20;
-const REAL_SHIFT_MS = 700; // a move this large is a real change, not noise
 const IMPRECISE_MS = 600;
-const ROUNDS = 3; // answers wanted per song
-const MAX_SENDS = 5; // ...within this many requests (the player doesn't always answer)
+const MAX_SENDS = 3; // per song: the player doesn't always answer
 const RETRY_AFTER_ERROR_MS = 2000;
+const COMMAND_MS = 250; // roughly how long the command takes to reach the player
+const MAX_GAP_MS = 1500; // the answer must be pinned down between two replies this close together
+const MAX_LATENCY_MS = 9000;
 
 export function createNudger({
   player,
@@ -25,11 +27,14 @@ export function createNudger({
   now = () => performance.now(),
   wallClock = () => Date.now(),
   delayMs = 700, // after the song appears; lets the song change settle first
-  gapMs = 2500, // between one answer and the next request
-  watchMs = 5000, // how long to wait for an answer before asking again
+  // How long to wait for an answer before asking again. Long, because an answer that
+  // turned up after the next request would be timed against the wrong one.
+  watchMs = 9000,
   schedule = (fn, ms) => setTimeout(fn, ms),
   cancel = (id) => clearTimeout(id),
-  onSent = () => {}, // a request went out: the next change of position is a re-report
+  onSent = () => {}, // a request went out
+  // An answer was timed: (reply, latencyMs). The song is latencyMs ahead of the reply.
+  onAnswer = () => {},
 } = {}) {
   let log = [];
   try {
@@ -60,33 +65,25 @@ export function createNudger({
     Object.assign(entry, more);
     save();
   };
-  // Entries written by earlier versions had one `shiftMs` instead of a list.
-  const shiftsOf = (e) => e.shifts || (e.answered && Number.isFinite(e.shiftMs) ? [e.shiftMs] : []);
-
-  /**
-   * How far Spotify's timestamp ("when the playback state last changed") is from the
-   * song's start going by the reported position. Kept for the log only: it turned out to
-   * be where Spotify counts from, not the moment the player really started.
-   */
-  function stampGap(pb) {
-    if (pb?.stateAt == null || !pb.isPlaying) return null;
-    const sampledWall = wallClock() - (now() - pb.sampledAt);
-    return Math.round(sampledWall - pb.progressMs - pb.stateAt);
-  }
+  // Entries written by earlier versions had one `shiftMs`, or a list of `shifts`.
+  const shiftOf = (e) => (Number.isFinite(e.shiftMs) ? e.shiftMs : e.shifts?.length ? e.shifts[e.shifts.length - 1] : null);
 
   async function nudge(track, entry) {
     const tries = (entry.tries || 0) + 1;
     try {
       const modes = await player.playbackModes();
       if (!modes?.isPlaying || modes.trackId !== track.id) return;
+      const sent = now();
       await player.setRepeat(modes.repeat);
+      const done = now();
       onSent();
       note(entry, { sent: true, tries, error: undefined });
       watching = {
         entry,
         track,
         trackId: track.id,
-        sentAt: now(),
+        commandAt: (sent + done) / 2 + COMMAND_MS, // when the player got it and reported
+        unchangedAt: done, // the latest moment the state was known not to have changed yet
         stateAt: modes.stateAt,
         origin: modes.progressMs - modes.sampledAt,
       };
@@ -100,10 +97,10 @@ export function createNudger({
   return {
     /**
      * A new song is playing: note how it arrived, and nudge the player shortly.
-     * `pb`: the reply that showed it. `info.changeMs`: how long the change from the
-     * previous song took (null for a skip); `info.addedMs`: what the lyrics added for it.
+     * `info.changeMs`: how long the change from the previous song took (null for a
+     * skip); `info.addedMs`: what the lyrics added for it at the start.
      */
-    trackStarted(track, pb = null, info = {}) {
+    trackStarted(track, info = {}) {
       if (!player?.playbackModes || !player.setRepeat || !track) return;
       cancel(timer);
       watching = null;
@@ -112,14 +109,15 @@ export function createNudger({
         track: track.name,
         changeMs: info.changeMs ?? null,
         addedMs: Math.round(info.addedMs ?? 0),
-        stampMs: stampGap(pb),
         sent: false,
-        shifts: [],
       });
       timer = schedule(() => nudge(track, entry), delayMs);
     },
 
-    /** Every reply from Spotify: did the nudge get an answer? */
+    /** True while an answer is awaited: the app polls faster then, to time it well. */
+    waiting: () => Boolean(watching),
+
+    /** Every reply from Spotify: has the player answered? */
     report(pb) {
       const w = watching;
       if (!w) return;
@@ -128,38 +126,44 @@ export function createNudger({
         return;
       }
       if (!pb.isPlaying || (pb.uncertaintyMs ?? 0) > IMPRECISE_MS) return;
-      const answered = pb.stateAt != null && pb.stateAt !== w.stateAt;
       const e = w.entry;
-      if (answered) {
+      if (pb.stateAt != null && pb.stateAt !== w.stateAt) {
         watching = null;
-        const shifts = [...shiftsOf(e), Math.round(pb.progressMs - pb.sampledAt - w.origin)];
-        note(e, { answered: true, shifts, afterMs: Math.round(now() - w.sentAt), stampAfterMs: stampGap(pb) });
-        // Another sample, until there are enough.
-        if (shifts.length < ROUNDS && e.tries < MAX_SENDS) timer = schedule(() => nudge(w.track, e), gapMs);
-      } else if (now() - w.sentAt > watchMs) {
+        // The report reached Spotify somewhere between the last reply that still showed
+        // the old state and this one.
+        const heardAt = (Math.max(w.unchangedAt, w.commandAt) + Math.max(pb.sampledAt, w.commandAt)) / 2;
+        const lateMs = Math.round(Math.max(0, heardAt - w.commandAt));
+        const pinned = pb.sampledAt - w.unchangedAt <= MAX_GAP_MS && lateMs <= MAX_LATENCY_MS;
+        note(e, {
+          answered: true,
+          shiftMs: Math.round(pb.progressMs - pb.sampledAt - w.origin), // how far Spotify's position moved
+          lateMs: pinned ? lateMs : null, // how late this report was (null: couldn't be timed)
+        });
+        if (pinned) onAnswer(pb, lateMs);
+      } else if (pb.sampledAt - w.commandAt > watchMs) {
         // No answer. The player sometimes ignores one: ask again, a few times at most.
         watching = null;
         if (e.tries < MAX_SENDS) timer = schedule(() => nudge(w.track, e), 0);
-        else if (!e.answered) note(e, { answered: false });
+        else note(e, { answered: false });
+      } else {
+        w.unchangedAt = pb.sampledAt;
       }
     },
-
-    stampGap,
 
     /** Totals and the latest songs, for the Debug section. */
     summary() {
       const sent = log.filter((e) => e.sent);
-      const answered = sent.filter((e) => shiftsOf(e).length);
-      const all = answered.flatMap(shiftsOf);
+      const answered = sent.filter((e) => e.answered);
+      const timed = answered.map((e) => e.lateMs).filter((ms) => Number.isFinite(ms));
       return {
         sent: sent.length,
         answered: answered.length,
-        // Answers that moved Spotify's position forward (a better report) or back (a later one).
-        forward: all.filter((ms) => ms >= REAL_SHIFT_MS).length,
-        back: all.filter((ms) => ms <= -REAL_SHIFT_MS).length,
+        timed: timed.length,
+        // How late the timed reports were, newest last.
+        lateMs: timed.slice(-6),
         failed: log.filter((e) => e.error).length,
         lastError: [...log].reverse().find((e) => e.error)?.error ?? null,
-        songs: log.slice(-8).reverse().map((e) => ({ ...e, shifts: shiftsOf(e) })),
+        songs: log.slice(-8).reverse().map((e) => ({ ...e, shiftMs: shiftOf(e) })),
       };
     },
   };

@@ -59,7 +59,7 @@ LRCLIB ──(get → search → free-text search)──▶ lyrics ────�
 | --- | --- |
 | `public/js/auth.js` | Authorization Code + PKCE login, token refresh (single-flight), logout |
 | `public/js/spotify.js` | `currently-playing`, play/pause/next/previous/seek; 401 → refresh + retry, 429 → back off |
-| `public/js/nudge.js` | Makes the player re-report its position a few times per song, so the lyrics can use the best report |
+| `public/js/nudge.js` | Asks the player to report after each song change and times the answer, to learn how late its report was |
 | `public/js/clock.js` | Interpolates playback position between polls |
 | `public/js/sync.js` | Follows what a short buffer of Spotify's late, noisy position reports agrees on |
 | `public/js/lyrics.js` | LRCLIB lookup with fallbacks, picks Lyricsfile → LRC → plain, caches in localStorage |
@@ -202,12 +202,13 @@ The app is built for the car's Chromium-based browser:
     heard about late, and the extra time is added to the lyrics for that song;
   - if Spotify is seen catching up shortly after a song starts, the size of that step is remembered and used for
     skips made on the car's own controls;
-  - **best of several reports:** each report from the car reaches Spotify with its own delay, so Spotify's
-    position is behind the sound by that much. A few times at the start of each song the app sends a command that
-    changes nothing ("set repeat mode" to what it already is), which makes the car report again
-    (`public/js/nudge.js`). A re-report that puts Spotify further back simply arrived later, so the lyrics keep
-    the more advanced position; one that moves it forward is followed. The outcome per song is shown under
-    ⚙️ → **Debug info** (at the bottom of the settings), together with the live timing numbers;
+  - **timing the car's reports:** each report from the car reaches Spotify with its own delay (measured in a real
+    car: from 0.2 s to about 4 s), and Spotify counts the position from when it heard. Shortly after each song
+    starts the app sends a command that changes nothing ("set repeat mode" to what it already is). The car gets it
+    at once and reports where it is; the time until Spotify's state is refreshed is how late that report was, and
+    is added to the lyrics (`public/js/nudge.js`). Later reports then only change how much is added;
+  - **Sync lyrics now** (⚙️ → Debug info): pauses for about two seconds, reads the exact position the car stopped
+    at, and runs the lyrics from there. Tapping a lyric line also leaves the lyrics exactly on the song;
   - replies that took seconds to arrive (slow network, busy page) are left out of the buffer;
   - a tapped line is held until Spotify confirms it.
 
