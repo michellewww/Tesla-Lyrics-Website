@@ -599,6 +599,9 @@ body.is-demo .spotify-only { display: none; }
 .report p { margin: 0 0 6px; }
 .report ul { margin: 0 0 8px; padding-left: 1.2em; }
 .report .note { color: var(--fg-2); }
+.debug { margin-top: 14px; }
+.debug summary { cursor: pointer; padding: 10px 0; font-weight: 600; }
+.debug pre { white-space: pre-wrap; word-break: break-word; font: 13.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; user-select: text; -webkit-user-select: text; }
 
 /* ---------- toast ---------- */
 

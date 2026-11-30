@@ -59,6 +59,8 @@ export class PlaybackSync {
     this.fresh = false; // Spotify's timeline has caught up with the player on this song
     this.start = null; // how the current song's start was seen
     this.impreciseRun = 0;
+    this.ignored = 0; // replies too slow to place the position (for the debug readout)
+    this.steps = []; // this song's steps of Spotify's timeline (for the debug readout)
     this.pendingSeek = null;
     this.ownChangeAt = null; // when this page last asked for another song
     this.touchedAt = null; // when this page last sent any command (seek, play, pause, skip)
@@ -93,6 +95,26 @@ export class PlaybackSync {
     if (!this.lateStarts.length) return 0;
     const usual = median(this.lateStarts);
     return usual >= MIN_USUAL_MS ? usual : 0;
+  }
+
+  /** The numbers behind the timing, for the Debug section in settings. */
+  debug(at = this.now()) {
+    const current = originOf(this.sp.ms, this.sp.at, this.sp.playing);
+    return {
+      spotifyMs: this.#spotifyAt(at),
+      lyricsMs: this.clock.position(at),
+      addedMs: this.offset,
+      residualsMs: this.buffer.map((o) => Math.round(o - current)),
+      steps: this.steps,
+      changeMs: this.start?.changeMs ?? null,
+      startedByPlayer: Boolean(this.start?.byPlayer),
+      holdingSeek: Boolean(this.pendingSeek),
+      ignoredReplies: this.ignored,
+      usualChangeMs: this.usualChangeTime,
+      changeTimes: [...this.changeTimes],
+      usualLateStartMs: this.usualLateStart,
+      lateStarts: [...this.lateStarts],
+    };
   }
 
   /** This page is about to change the song itself: Spotify hears of that at once. */
@@ -158,6 +180,7 @@ export class PlaybackSync {
 
     // On a connection where every reply is slow, slow replies are all there is: use them.
     this.impreciseRun = precise ? 0 : this.impreciseRun + 1;
+    if (!precise) this.ignored++;
     if (this.impreciseRun >= IMPRECISE_RUN) precise = true;
 
     if (this.pendingSeek) {
@@ -280,6 +303,7 @@ export class PlaybackSync {
     this.trackId = trackId;
     this.pendingSeek = null;
     this.impreciseRun = 0;
+    this.steps = [];
     this.fresh = own; // our own command reaches Spotify's servers first
     this.buffer = precise ? [originOf(progressMs, at, isPlaying)] : [];
     this.clock.trackId = trackId;
@@ -306,6 +330,7 @@ export class PlaybackSync {
       const late = sinceEnd - progressMs;
       if (sinceEnd >= 0 && sinceEnd < MAX_DELAY_MS + 5000 && late > -JUMP_MS && late < MAX_DELAY_MS) {
         const extra = late - this.usualChangeTime;
+        this.start.changeMs = Math.round(late); // for the timing log
         if (precise) this.#noteChange(Math.max(0, late));
         return extra >= LATE_CHANGE_MS ? extra : 0;
       }
@@ -332,6 +357,8 @@ export class PlaybackSync {
     } else {
       this.fresh = false; // a seek on the player: heard about late, like a new song
     }
+    this.steps.push({ deltaMs: Math.round(delta), atMs: Math.round(this.clock.position(at)), droppedMs: Math.round(this.offset) });
+    if (this.steps.length > 5) this.steps.shift();
     this.offset = 0;
     this.#moveTo(origin, at);
   }

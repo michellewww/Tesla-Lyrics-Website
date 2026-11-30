@@ -81,6 +81,8 @@ function readTimes(key) {
     return [];
   }
 }
+// Counters for the Debug section in settings.
+const stats = { polls: 0, failed: 0, limited: 0, lastWaitSec: 0, lastError: null, lastPb: null, lastControl: null };
 const state = {
   player: null,
   lyricsProvider: null,
@@ -345,6 +347,8 @@ async function poll() {
   try {
     const pb = await state.player.nowPlaying();
     if (seq !== state.pollSeq) return; // superseded by a newer poll
+    stats.polls++;
+    stats.lastPb = pb;
     state.failures = 0;
     setConnection(true);
     applyPlayback(pb);
@@ -356,6 +360,13 @@ async function poll() {
       return;
     }
     console.warn('Poll failed', e);
+    if (e instanceof RateLimitError) {
+      stats.limited++;
+      stats.lastWaitSec = e.retryAfterSec;
+    } else {
+      stats.failed++;
+      stats.lastError = String(e?.message || e).slice(0, 60);
+    }
     state.failures++;
     setConnection(false);
     delay = e instanceof RateLimitError ? e.retryAfterSec * 1000 : Math.min(30_000, 2000 * 2 ** (state.failures - 1));
@@ -401,7 +412,7 @@ function applyPlayback(pb) {
       durationMs: track.durationMs,
     });
     // Experiment (nudge.js): ask the player to report afresh after each song change.
-    if (changed && pb.isPlaying) state.nudger?.trackStarted(track);
+    if (changed && pb.isPlaying) state.nudger?.trackStarted(track, pb, { changeMs: clock.start?.changeMs ?? null, addedMs: clock.offset });
     else state.nudger?.report(pb);
   } else {
     clock.stop();
@@ -846,7 +857,9 @@ async function control(action, optimistic, confirmAfterMs = 600) {
   renderPlayState();
   try {
     await action();
+    stats.lastControl = { at: Date.now(), ok: true };
   } catch (e) {
+    stats.lastControl = { at: Date.now(), ok: false, msg: `${e?.status ?? ''} ${e?.message || e}`.trim().slice(0, 70) };
     reportControlError(e);
   }
   pollSoon(confirmAfterMs);
@@ -977,6 +990,14 @@ function bindUi() {
     els.menu.showModal();
   });
   $('check-connection')?.addEventListener('click', checkConnection);
+  // Debug readout: refreshed every second while it is open.
+  let debugTimer = null;
+  $('debug')?.addEventListener('toggle', (e) => {
+    clearInterval(debugTimer);
+    if (!e.target.open) return;
+    renderDebug();
+    debugTimer = setInterval(() => (els.menu.open ? renderDebug() : null), 1000);
+  });
   els.menu.addEventListener('click', (e) => {
     if (e.target === els.menu) els.menu.close(); // tap outside the sheet
   });
@@ -1075,6 +1096,58 @@ function renderAccount() {
 }
 
 /** Settings → "Check Spotify connection": show what Spotify itself reports for this account. */
+/** The numbers behind the lyric timing, as plain text to read out (English only). */
+function renderDebug() {
+  const box = $('debug-report');
+  if (!box) return;
+  const sec = (ms, sign = false) => {
+    if (ms == null) return '–';
+    const v = (ms / 1000).toFixed(1).replace(/^-0\.0$/, '0.0');
+    return `${sign && Number(v) > 0 ? '+' : ''}${v}`;
+  };
+  const list = (arr, sign) => (arr.length ? arr.map((ms) => sec(ms, sign)).join(' ') : 'none yet');
+  const clockTime = (ms) => `${Math.floor(ms / 60000)}:${((ms % 60000) / 1000).toFixed(1).padStart(4, '0')}`;
+  const d = clock.debug();
+  const pb = stats.lastPb;
+  const n = state.nudger?.summary();
+  const version = new URL(import.meta.url).searchParams.get('v') || 'local';
+  const ly = state.lyricsRaw || state.lyrics;
+  const lines = [
+    `Version ${version.slice(0, 7)} · ${isTeslaBrowser() ? 'Tesla browser' : 'other browser'}${DEMO ? ' · demo' : ''}`,
+    '',
+    'NOW',
+    `Song: ${state.track ? state.track.name.slice(0, 28) : 'none'} (${state.isPlaying ? 'playing' : 'paused'})`,
+    `Lyrics: ${ly?.status ?? '–'}${ly?.source ? ` from ${ly.source}` : ''}${ly?.status === 'synced' ? (ly.wordSynced ? ', word-timed' : ', line-timed') : ''}`,
+    `Position: lyrics ${clockTime(d.lyricsMs)} · Spotify ${clockTime(Math.max(0, d.spotifyMs))} · added ${sec(d.addedMs, true)} s${d.holdingSeek ? ' · holding a tapped line' : ''}`,
+    `Timing offset setting: ${sec(settings.offsetMs, true)} s`,
+    `Last replies vs timeline (s): ${list(d.residualsMs, true)}`,
+    `Reply took: ${pb?.uncertaintyMs != null ? Math.round(pb.uncertaintyMs * 2) : '–'} ms · too slow to use: ${d.ignoredReplies}`,
+    `Timestamp gap: ${sec(state.nudger?.stampGap(pb) ?? null)} s`,
+    `This song: ${d.startedByPlayer ? 'started on the player' : 'first seen / started here'} · change took ${sec(d.changeMs)} s`,
+    `Corrections this song (s @ position): ${d.steps.length ? d.steps.map((x) => `${sec(x.deltaMs, true)} @ ${clockTime(x.atMs)}`).join(', ') : 'none'}`,
+    '',
+    'THIS PLAYER',
+    `Usual song-change time: ${sec(d.usualChangeMs)} s · seen: ${list(d.changeTimes)}`,
+    `Catch-up delay for skips: ${sec(d.usualLateStartMs)} s · seen: ${list(d.lateStarts)}`,
+    '',
+    'SPOTIFY',
+    `Polls: ${stats.polls} ok · ${stats.failed} failed · ${stats.limited} turned away${stats.limited ? ` (last wait ${stats.lastWaitSec} s)` : ''}`,
+    stats.lastError ? `Last poll error: ${stats.lastError}` : null,
+    `Last control: ${stats.lastControl ? `${stats.lastControl.ok ? 'ok' : `FAILED ${stats.lastControl.msg}`}, ${Math.round((Date.now() - stats.lastControl.at) / 1000)} s ago` : 'none yet'}`,
+    '',
+    'NUDGE TEST',
+    n ? `Asked ${n.sent} · refreshed ${n.answered} · corrected ${n.corrected}${n.failed ? ` · not sent ${n.failed} (${n.lastError})` : ''}` : 'not running',
+  ];
+  if (n?.songs.length) {
+    lines.push('', 'LAST SONGS (s): change · added · stamp · nudge · stamp after');
+    for (const e of n.songs) {
+      const nudge = e.error ? 'failed' : !e.sent ? 'not sent' : e.answered ? sec(e.shiftMs, true) : e.answered === false ? 'no answer' : 'waiting';
+      lines.push(`${e.track.slice(0, 16).padEnd(16)} ${sec(e.changeMs)} · ${sec(e.addedMs, true)} · ${sec(e.stampMs)} · ${nudge} · ${sec(e.stampAfterMs ?? null)}`);
+    }
+  }
+  box.textContent = lines.filter((l) => l !== null).join('\n');
+}
+
 async function checkConnection() {
   const box = $('connection-report');
   if (!box || !state.player?.connectionInfo) return;

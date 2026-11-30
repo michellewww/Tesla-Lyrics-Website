@@ -33,9 +33,7 @@ export function createNudger({
   let timer = null;
   let watching = null;
 
-  function record(entry) {
-    log.push({ at: wallClock(), ...entry });
-    if (log.length > KEEP) log.shift();
+  function save() {
     try {
       storage?.setItem(KEY, JSON.stringify(log));
     } catch {
@@ -43,33 +41,73 @@ export function createNudger({
     }
   }
 
+  /** One log entry per song; later findings about that song are added to it. */
+  function open(entry) {
+    log.push(entry);
+    if (log.length > KEEP) log.shift();
+    save();
+    return entry;
+  }
+  const note = (entry, more) => {
+    Object.assign(entry, more);
+    save();
+  };
+
+  /**
+   * Spotify's reply carries a timestamp, documented as "when the playback state last
+   * changed". If that is when the song really started on the player, the position Spotify
+   * reports should be (now − timestamp). `stampMs` is how far the two disagree: the song's
+   * start going by the position, minus the timestamp. It includes any difference between
+   * this device's clock and Spotify's, so it is the *change* from song to song that tells:
+   * the same every time → the timestamp is just where Spotify counts from; larger on the
+   * songs that arrived late → the timestamp is the real start, and shows the delay.
+   */
+  function stampGap(pb) {
+    if (pb?.stateAt == null || !pb.isPlaying) return null;
+    const sampledWall = wallClock() - (now() - pb.sampledAt);
+    return Math.round(sampledWall - pb.progressMs - pb.stateAt);
+  }
+
   /** Has a nudge ever been followed by the position really moving? Then answers can be trusted. */
   const proven = () => log.some((e) => e.answered && Math.abs(e.shiftMs) >= REAL_SHIFT_MS);
 
-  async function nudge(track) {
+  async function nudge(track, entry) {
     try {
       const modes = await player.playbackModes();
       if (!modes?.isPlaying || modes.trackId !== track.id) return;
       await player.setRepeat(modes.repeat);
+      note(entry, { sent: true });
       watching = {
+        entry,
         trackId: track.id,
-        name: track.name,
         sentAt: now(),
         stateAt: modes.stateAt,
         origin: modes.progressMs - modes.sampledAt,
       };
     } catch (e) {
-      record({ track: track.name, sent: false, error: String(e?.message || e).slice(0, 80) });
+      note(entry, { error: String(e?.message || e).slice(0, 80) });
     }
   }
 
   return {
-    /** A new song is playing: nudge the player shortly. */
-    trackStarted(track) {
+    /**
+     * A new song is playing: note how it arrived, and nudge the player shortly.
+     * `pb`: the reply that showed it. `info.changeMs`: how long the change from the
+     * previous song took (null for a skip); `info.addedMs`: what the lyrics added for it.
+     */
+    trackStarted(track, pb = null, info = {}) {
       if (!player?.playbackModes || !player.setRepeat || !track) return;
       cancel(timer);
       watching = null;
-      timer = schedule(() => nudge(track), delayMs);
+      const entry = open({
+        at: wallClock(),
+        track: track.name,
+        changeMs: info.changeMs ?? null,
+        addedMs: Math.round(info.addedMs ?? 0),
+        stampMs: stampGap(pb),
+        sent: false,
+      });
+      timer = schedule(() => nudge(track, entry), delayMs);
     },
 
     /** Every reply from Spotify: did the nudge get an answer? */
@@ -85,17 +123,18 @@ export function createNudger({
       if (answered) {
         watching = null;
         const shiftMs = Math.round(pb.progressMs - pb.sampledAt - w.origin);
-        record({ track: w.name, sent: true, answered: true, shiftMs, afterMs: Math.round(now() - w.sentAt) });
+        note(w.entry, { answered: true, shiftMs, afterMs: Math.round(now() - w.sentAt), stampAfterMs: stampGap(pb) });
         // Only once a nudge has been seen to really correct the position is an answer
         // taken as "Spotify now knows where the song is".
         if (proven()) onFresh();
       } else if (now() - w.sentAt > watchMs) {
         watching = null;
-        record({ track: w.name, sent: true, answered: false });
+        note(w.entry, { answered: false });
       }
     },
 
     proven,
+    stampGap,
 
     /** Totals for the connection check. */
     summary() {
@@ -107,8 +146,10 @@ export function createNudger({
         answered: answered.length,
         corrected: corrected.length,
         shiftsMs: corrected.map((e) => e.shiftMs),
-        failed: log.length - sent.length,
+        failed: log.filter((e) => e.error).length,
         lastError: [...log].reverse().find((e) => e.error)?.error ?? null,
+        // The latest songs, newest first, for reading out.
+        songs: log.slice(-8).reverse(),
       };
     },
   };

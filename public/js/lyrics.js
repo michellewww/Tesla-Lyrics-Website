@@ -427,6 +427,7 @@ export function createLyricsProvider({
       const startedAs = generation.get(track.id) || 0;
       const { record, incomplete } = await lookup(track, alternates);
       const result = toResult(record);
+      if (record) result.source = record.source || 'lrclib'; // shown in the Debug section
       const durationSec = track.durationMs ? Math.round(track.durationMs / 1000) : 0;
       // Synced lyrics from a version of a different length: timing is probably off.
       if (result.status === 'synced' && durationSec && record?.duration && Math.abs(record.duration - durationSec) > SAME_LENGTH_SEC) {

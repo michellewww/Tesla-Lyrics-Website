@@ -257,6 +257,12 @@
         <button id="menu-client" type="button" class="btn" data-i18n="settings.changeClient" hidden>Change Client ID</button>
       </div>
       <p class="hint" data-i18n-html="settings.tip"></p>
+
+      <details id="debug" class="debug">
+        <summary data-i18n="settings.debug">Debug info</summary>
+        <p class="hint" data-i18n="settings.debugHint">Numbers for tracking down timing problems. They update every second.</p>
+        <pre id="debug-report" class="report"></pre>
+      </details>
     </form>
   </dialog>
 

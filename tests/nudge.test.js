@@ -124,3 +124,18 @@ test('Spotify calls: playback modes are read and the repeat mode is set', async 
   assert.ok(fetchFn.calls[1].url.endsWith('/me/player/repeat?state=track'));
   assert.equal(fetchFn.calls[1].init.method, 'PUT');
 });
+
+test('each song logs how it arrived: change time, what was added, and the timestamp gap', async () => {
+  const h = setup();
+  h.t = 5000; // local clock; the wall clock is fixed at 1_700_000_000_000
+  // Spotify says: 2 s into the song, measured 1 s ago, state last changed 9.5 s before now.
+  const pb = { track: { id: 't1' }, isPlaying: true, progressMs: 2000, sampledAt: 4000, stateAt: 1_700_000_000_000 - 9500 };
+  h.nudger.trackStarted(TRACK, pb, { changeMs: 5200, addedMs: 3700 });
+  const [song] = h.nudger.summary().songs;
+  assert.deepEqual([song.track, song.changeMs, song.addedMs, song.sent], ['Song', 5200, 3700, false]);
+  // By the position the song started 3 s ago; the timestamp says 9.5 s ago: 6.5 s apart.
+  assert.equal(song.stampMs, 6500);
+  await h.fire();
+  assert.equal(h.nudger.summary().songs[0].sent, true); // same entry, updated
+  assert.equal(h.nudger.summary().songs.length, 1);
+});

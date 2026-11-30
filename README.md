@@ -204,7 +204,8 @@ The app is built for the car's Chromium-based browser:
     skips made on the car's own controls;
   - **experiment:** shortly after each song starts, the app sends a command that changes nothing ("set repeat mode"
     to what it already is), hoping the car answers Spotify with a fresh report of where it really is
-    (`public/js/nudge.js`). Whether it did is logged and shown under ⚙️ → **Check Spotify connection**. Once a
+    (`public/js/nudge.js`). Whether it did is logged and shown under ⚙️ → **Debug info** (at the bottom of the
+    settings), together with the live timing numbers. Once a
     nudge has been seen to correct the position, an answer overrides the app's own estimate;
   - replies that took seconds to arrive (slow network, busy page) are left out of the buffer;
   - a tapped line is held until Spotify confirms it.
