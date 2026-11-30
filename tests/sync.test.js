@@ -4,9 +4,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PlaybackSync } from '../public/js/sync.js';
 
-function harness() {
+// PROMPT: a player whose song changes normally reach Spotify at once.
+const PROMPT = { changeTimes: [0, 0, 0] };
+function harness(opts = {}) {
   let t = 0;
-  const sync = new PlaybackSync({ now: () => t });
+  const sync = new PlaybackSync({ now: () => t, ...opts });
   const jumpsBack = [];
   const report = (r) => {
     const before = sync.position(r.sampledAt ?? t);
@@ -129,7 +131,7 @@ function followOn(h) {
 }
 
 test('one badly timed reply during a slow lyrics load does not leave the song lagging', () => {
-  const h = harness();
+  const h = harness(PROMPT);
   followOn(h);
   for (let i = 37; i <= 90; i++) {
     h.t = i * 1000;
@@ -141,7 +143,7 @@ test('one badly timed reply during a slow lyrics load does not leave the song la
 });
 
 test('a wrong position from a slow reply is not kept even when it claims to be precise', () => {
-  const h = harness();
+  const h = harness(PROMPT);
   followOn(h);
   for (let i = 37; i <= 90; i++) {
     h.t = i * 1000;
@@ -238,7 +240,7 @@ test('an older failed seek does not cancel a newer one', () => {
 // from then, and nothing shows when it really happened. The delay measured at song ends
 // is reused for it.
 test('a skip sent from this page is not shifted: Spotify hears of it at once', () => {
-  const h = harness();
+  const h = harness(PROMPT);
   followOn(h);
   h.t = 50_000;
   h.sync.expectChange();
@@ -315,8 +317,8 @@ test('a small steady difference is followed through the middle of the buffer', (
   assert.ok(Math.abs(h.sync.position() - (20_000 + h.t - 500)) < 200, String(h.sync.position()));
 });
 
-test('a song that follows on a caught-up timeline is counted from the moment the last one ended', () => {
-  const h = harness();
+test('a song heard about 5 s late on a normally prompt player is counted from when the last one ended', () => {
+  const h = harness(PROMPT);
   followOn(h); // B really started at t = 30 s; Spotify heard 5 s late
   for (let i = 37; i <= 60; i++) {
     h.t = i * 1000;
@@ -331,7 +333,6 @@ test('a song that follows on a caught-up timeline is counted from the moment the
   }
   assert.ok(Math.abs(h.sync.position() - (h.t - 30_000)) < 300);
   assert.deepEqual(h.jumpsBack.filter((j) => j.t > 36_000), []);
-  assert.ok(Math.abs(h.sync.usualLateStart - 5000) < 200, String(h.sync.usualLateStart));
 });
 
 // The bug this model replaces: each song's start was timed from where the *lyrics* had the
@@ -368,8 +369,8 @@ test('gaps between songs never build up: the lyrics are back on the truth once S
 });
 
 test('a car skip is timed with the usual delay, and corrected when Spotify catches up', () => {
-  const h = harness();
-  followOn(h); // teaches a 5 s delay
+  const h = harness({ ...PROMPT, lateStarts: [5000] }); // Spotify was seen catching up by 5 s before
+  followOn(h);
   for (let i = 37; i <= 50; i++) {
     h.t = i * 1000;
     h.report({ trackId: 'b', progressMs: h.t - 35_000 });
@@ -422,7 +423,7 @@ test('without anything measured, a new song simply follows what Spotify reports'
 });
 
 test('pausing in the car drops the late-start offset', () => {
-  const h = harness();
+  const h = harness(PROMPT);
   followOn(h);
   h.t = 37_000;
   h.report({ trackId: 'b', progressMs: 2000 });
@@ -442,4 +443,64 @@ test('a failed tapped seek puts the lyrics back on Spotify\'s timeline', () => {
   assert.equal(h.sync.position(), 120_000);
   h.sync.cancelSeek(seek);
   assert.equal(h.sync.position(), 51_000);
+});
+
+// ---------- song changes, judged against what is usual for the player ----------
+
+// Plays `songs` (each 20 s) one after another. `heardLate[i]` is how long after song i
+// really started Spotify hears of it; Spotify never catches up within a song.
+function playThrough(h, heardLate, each) {
+  const LEN = 20_000;
+  let start = 0;
+  heardLate.forEach((late, song) => {
+    for (let t = start; t < start + LEN; t += 1000) {
+      h.t = t;
+      const real = t - start;
+      if (real < late && song > 0) h.report({ trackId: `s${song - 1}`, progressMs: LEN, durationMs: LEN });
+      else {
+        h.report({ trackId: `s${song}`, progressMs: real - late, durationMs: LEN });
+        each?.(song, real, h.sync.position());
+      }
+    }
+    start += LEN;
+  });
+}
+
+test('an occasional song change heard 5 s late is made up for, with no catching up needed', () => {
+  const h = harness();
+  // The player normally takes 1 s to get a new song to Spotify; song 5 takes 6 s.
+  const late = [0, 1000, 1000, 1000, 1000, 6000, 1000, 1000];
+  playThrough(h, late, (song, real, shown) => {
+    if (song === 0 || real < late[song] + 1000) return;
+    // Every song ends up the same, ordinary second behind — including the late one.
+    assert.ok(Math.abs(shown - (real - 1000)) < 300, `song ${song} at ${real}: ${shown}`);
+  });
+});
+
+test('ordinary song changes are taken as reported, so the lyrics never creep ahead', () => {
+  const h = harness();
+  const late = [0, 1200, 800, 1500, 900, 1300, 1100, 1400, 1000, 1200];
+  playThrough(h, late, (song, real, shown) => {
+    assert.ok(shown <= real + 50, `song ${song} at ${real}: ${shown} is ahead`);
+    assert.ok(shown >= real - 1600, `song ${song} at ${real}: ${shown}`);
+  });
+});
+
+test('a player that is always slow to report is not treated as late every time', () => {
+  const h = harness();
+  const shifts = [];
+  playThrough(h, [0, 3000, 3000, 3000, 3000, 3000, 3000], (song, real, shown) => {
+    if (real === 10_000) shifts.push(shown - (real - 3000));
+  });
+  // The first changes look late against the assumed 1.5 s; once 3 s is known to be this
+  // player's usual, songs are taken as reported.
+  assert.deepEqual(shifts.slice(-3), [0, 0, 0]);
+});
+
+test('song-change times are remembered between visits', () => {
+  let saved = null;
+  const h = harness({ changeTimes: [1000, 1000, 'x', 1000], onChangeTime: (l) => (saved = l) });
+  assert.equal(h.sync.usualChangeTime, 1000);
+  playThrough(h, [0, 1000]);
+  assert.deepEqual(saved, [1000, 1000, 1000, 1000]);
 });

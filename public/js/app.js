@@ -63,15 +63,18 @@ const settings = loadSettings(storage);
 // Decides which of Spotify's (late, noisy) position reports to follow; see sync.js.
 const HAS_CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const KEY_LATE_STARTS = 'sync:report_delays'; // (the older 'sync:late_starts' held inflated values)
+const KEY_CHANGE_TIMES = 'sync:change_times';
 const clock = new PlaybackSync({
-  lateStarts: DEMO ? [] : readLateStarts(),
+  lateStarts: DEMO ? [] : readTimes(KEY_LATE_STARTS),
   onLateStart: (list) => !DEMO && storage.setItem(KEY_LATE_STARTS, JSON.stringify(list)),
+  changeTimes: DEMO ? [] : readTimes(KEY_CHANGE_TIMES),
+  onChangeTime: (list) => !DEMO && storage.setItem(KEY_CHANGE_TIMES, JSON.stringify(list)),
 });
 
-// How late this player's Spotify has reported new songs before (see sync.js).
-function readLateStarts() {
+// What this player's timing has looked like before (see sync.js).
+function readTimes(key) {
   try {
-    const list = JSON.parse(storage.getItem(KEY_LATE_STARTS));
+    const list = JSON.parse(storage.getItem(key));
     return Array.isArray(list) ? list : [];
   } catch {
     return [];

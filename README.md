@@ -196,8 +196,11 @@ The app is built for the car's Chromium-based browser:
   - the lyrics follow the middle of the buffer, so one badly timed reply never moves them;
   - when the two newest replies agree with each other but not with the rest (a seek, a rewind, or Spotify catching
     up), the lyrics move there — forwards or backwards — and the older replies are dropped;
-  - when Spotify catches up shortly after a song starts, the size of that step is the car's reporting delay. The
-    usual delay is added at the start of the next songs and dropped as soon as Spotify catches up again;
+  - when one song follows another, the time from the first one's end to Spotify hearing of the next is compared
+    with what is usual for the player. An ordinary change is taken as reported; one that took clearly longer was
+    heard about late, and the extra time is added to the lyrics for that song;
+  - if Spotify is seen catching up shortly after a song starts, the size of that step is remembered and used for
+    skips made on the car's own controls;
   - replies that took seconds to arrive (slow network, busy page) are left out of the buffer;
   - a tapped line is held until Spotify confirms it.
 

@@ -10,14 +10,17 @@
 //     seek, a rewind, or Spotify catching up — the timeline steps there, forwards or
 //     backwards, and the older samples are dropped. So the lyrics correct themselves in
 //     either direction within about two replies.
-//   - Spotify counts a new song from the moment it *hears* about it, which from a car is a
-//     few seconds after it really started. Later the car reports again and Spotify's
-//     timeline steps forward to the truth. The size of that step is the car's reporting
-//     delay, measured from Spotify's own numbers. The usual delay is added at the start of
-//     the next songs, and dropped the moment Spotify catches up (its timeline is then the
-//     truth, whether we had added too much or too little).
-//   - Nothing is carried from this layer's own guesses into the next song: delays are only
-//     measured between Spotify's timelines, so an error cannot build up song after song.
+//   - Spotify counts a new song from the moment it *hears* about it. A car may never report
+//     again during the song, so a song heard about late stays late. When one song follows
+//     another, the time from the first one's end to Spotify hearing of the next is measured
+//     and compared with what is usual for this player (the middle of the last few such
+//     times). An ordinary change is taken as Spotify reports it. One that took clearly
+//     longer than usual was heard late: the extra time is added to the lyrics.
+//   - Because every ordinary change goes back to exactly what Spotify reports, an error
+//     cannot build up song after song.
+//   - A skip on the player's own controls has no end to measure from. If Spotify is ever
+//     seen catching up (its timeline stepping forward early in a song), the size of that
+//     step is remembered and used for such skips; otherwise they follow Spotify as reported.
 //   - Replies that took seconds to arrive say what is playing but not precisely where, so
 //     they are not buffered (unless every reply is like that).
 //   - A tapped line is held until Spotify's timeline moves there.
@@ -34,6 +37,9 @@ const MAX_DELAY_MS = 10_000; // a forward step up to this size is Spotify catchi
 const LEARN_WINDOW_MS = 30_000; // ...and teaches the delay if it comes this early in a song
 const SEEK_HOLD_MS = 20_000; // how long a tapped line waits for Spotify to confirm it
 const DELAYS_KEPT = 5; // measured delays the usual one is taken from
+const CHANGES_KEPT = 7; // song-change times the usual one is taken from
+const USUAL_CHANGE_MS = 1500; // assumed until a few song changes have been measured
+const LATE_CHANGE_MS = 1500; // a change this much slower than usual was heard about late
 const MIN_USUAL_MS = 300; // a usual delay smaller than this is treated as none
 const OWN_MS = 15_000; // a change this soon after our own command is ours
 
@@ -43,7 +49,7 @@ export class PlaybackSync {
    * first song change of a drive is already timed right. `onLateStart(list)` is called
    * when one is measured.
    */
-  constructor({ now = () => performance.now(), lateStarts = [], onLateStart = null } = {}) {
+  constructor({ now = () => performance.now(), lateStarts = [], onLateStart = null, changeTimes = [], onChangeTime = null } = {}) {
     this.now = now;
     this.clock = new PlaybackClock({ now }); // what the lyrics follow: Spotify's timeline + offset
     this.trackId = null;
@@ -58,6 +64,16 @@ export class PlaybackSync {
     this.touchedAt = null; // when this page last sent any command (seek, play, pause, skip)
     this.lateStarts = lateStarts.filter((v) => Number.isFinite(v) && v >= 0 && v < MAX_DELAY_MS).slice(-DELAYS_KEPT);
     this.onLateStart = onLateStart;
+    // How long song changes took before (end of one song → Spotify hearing of the next).
+    this.changeTimes = changeTimes.filter((v) => Number.isFinite(v) && v >= 0 && v < MAX_DELAY_MS).slice(-CHANGES_KEPT);
+    this.onChangeTime = onChangeTime;
+  }
+
+  /** How long a song change usually takes on this player, ms. */
+  get usualChangeTime() {
+    // Until three have been measured, an assumed value is counted in with them.
+    const known = this.changeTimes.length >= 3 ? this.changeTimes : [USUAL_CHANGE_MS, ...this.changeTimes];
+    return median(known);
   }
 
   position(at) {
@@ -237,10 +253,10 @@ export class PlaybackSync {
   }
 
   #startTrack(trackId, progressMs, at, isPlaying, durationMs, precise) {
-    // When Spotify's timeline of the previous song reaches its end. If that timeline had
-    // caught up with the player, this is when the song really ended and the new one began.
+    // When the previous song reached its end, going by the timeline the lyrics followed.
     const prevDuration = this.clock.durationMs;
-    const endedAt = this.trackId !== null && this.sp.playing && Number.isFinite(prevDuration) ? this.sp.at + (prevDuration - this.sp.ms) : null;
+    const endedAt =
+      this.trackId !== null && this.sp.playing && Number.isFinite(prevDuration) ? this.sp.at + (prevDuration - this.sp.ms - this.offset) : null;
     const own = this.ownChangeAt !== null && this.now() - this.ownChangeAt < OWN_MS;
     this.ownChangeAt = null;
     this.start = {
@@ -248,7 +264,7 @@ export class PlaybackSync {
       precise,
       // Changed on the player itself (not from this page, and not the first song we see).
       byPlayer: this.trackId !== null && !own,
-      endedAt: this.fresh ? endedAt : null,
+      endedAt,
     };
     this.trackId = trackId;
     this.pendingSeek = null;
@@ -263,8 +279,12 @@ export class PlaybackSync {
 
   /**
    * How much later than it really started Spotify counts this song from (0 if n/a).
-   * Measured when the song followed the previous one's end on a caught-up timeline;
-   * otherwise the usual delay measured before.
+   *
+   * When the song followed the previous one's end: the change took `late` ms (end of that
+   * song → the moment Spotify counts this one from). That always includes the player's
+   * ordinary start-up and reporting time, which the listener doesn't notice; only what is
+   * clearly beyond the usual is treated as lateness. Otherwise (a skip on the player) the
+   * delay seen when Spotify last caught up, if any.
    */
   #startOffset(progressMs, at, isPlaying, precise) {
     const { byPlayer, endedAt } = this.start;
@@ -274,12 +294,18 @@ export class PlaybackSync {
       const sinceEnd = at - endedAt;
       const late = sinceEnd - progressMs;
       if (sinceEnd >= 0 && sinceEnd < MAX_DELAY_MS + 5000 && late > -JUMP_MS && late < MAX_DELAY_MS) {
-        const measured = Math.max(0, late);
-        if (precise) this.#learn(measured);
-        return measured;
+        const extra = late - this.usualChangeTime;
+        if (precise) this.#noteChange(Math.max(0, late));
+        return extra >= LATE_CHANGE_MS ? extra : 0;
       }
     }
     return this.usualLateStart;
+  }
+
+  #noteChange(ms) {
+    this.changeTimes.push(Math.round(ms));
+    if (this.changeTimes.length > CHANGES_KEPT) this.changeTimes.shift();
+    this.onChangeTime?.([...this.changeTimes]);
   }
 
   /** Spotify's timeline stepped by `delta` ms to `origin`, as two samples agree. */
