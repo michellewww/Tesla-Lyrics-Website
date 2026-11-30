@@ -59,7 +59,7 @@ LRCLIB ──(get → search → free-text search)──▶ lyrics ────�
 | --- | --- |
 | `public/js/auth.js` | Authorization Code + PKCE login, token refresh (single-flight), logout |
 | `public/js/spotify.js` | `currently-playing`, play/pause/next/previous/seek; 401 → refresh + retry, 429 → back off |
-| `public/js/nudge.js` | Experiment: prompts the player to re-report its position after a song change, and logs the outcome |
+| `public/js/nudge.js` | Makes the player re-report its position a few times per song, so the lyrics can use the best report |
 | `public/js/clock.js` | Interpolates playback position between polls |
 | `public/js/sync.js` | Follows what a short buffer of Spotify's late, noisy position reports agrees on |
 | `public/js/lyrics.js` | LRCLIB lookup with fallbacks, picks Lyricsfile → LRC → plain, caches in localStorage |
@@ -202,11 +202,12 @@ The app is built for the car's Chromium-based browser:
     heard about late, and the extra time is added to the lyrics for that song;
   - if Spotify is seen catching up shortly after a song starts, the size of that step is remembered and used for
     skips made on the car's own controls;
-  - **experiment:** shortly after each song starts, the app sends a command that changes nothing ("set repeat mode"
-    to what it already is), hoping the car answers Spotify with a fresh report of where it really is
-    (`public/js/nudge.js`). Whether it did is logged and shown under ⚙️ → **Debug info** (at the bottom of the
-    settings), together with the live timing numbers. Once a
-    nudge has been seen to correct the position, an answer overrides the app's own estimate;
+  - **best of several reports:** each report from the car reaches Spotify with its own delay, so Spotify's
+    position is behind the sound by that much. A few times at the start of each song the app sends a command that
+    changes nothing ("set repeat mode" to what it already is), which makes the car report again
+    (`public/js/nudge.js`). A re-report that puts Spotify further back simply arrived later, so the lyrics keep
+    the more advanced position; one that moves it forward is followed. The outcome per song is shown under
+    ⚙️ → **Debug info** (at the bottom of the settings), together with the live timing numbers;
   - replies that took seconds to arrive (slow network, busy page) are left out of the buffer;
   - a tapped line is held until Spotify confirms it.
 

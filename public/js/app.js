@@ -162,7 +162,7 @@ async function boot() {
     state.player = demo.player;
     // ?nudge tries the re-report experiment against the demo's simulated car.
     if (new URLSearchParams(location.search).has('nudge')) {
-      state.nudger = createNudger({ player: state.player, storage: null, onFresh: () => clock.trustSpotify() });
+      state.nudger = createNudger({ player: state.player, storage: null, onSent: () => clock.noteNudge() });
     }
     state.lyricsProvider = demo.lyrics;
     document.body.classList.add('is-demo');
@@ -201,7 +201,7 @@ async function boot() {
   }
 
   state.player = createSpotify({ auth: state.auth });
-  state.nudger = createNudger({ player: state.player, storage, onFresh: () => clock.trustSpotify() });
+  state.nudger = createNudger({ player: state.player, storage, onSent: () => clock.noteNudge() });
   // Other lyric sources, in order: QQ Music (your own relay, if set), then NetEase.
   const others = [
     CONFIG.lyricsRelay && createQQLyrics({ relay: CONFIG.lyricsRelay }),
@@ -1190,16 +1190,18 @@ function renderDebug() {
     `v${version.slice(0, 7)} · ${isTeslaBrowser() ? 'Tesla' : 'other'}${DEMO ? ' · demo' : ''} · ${state.track ? state.track.name.slice(0, 24) : 'no song'} · ${state.isPlaying ? 'playing' : 'paused'} · ${lyricsFrom}`,
     `Lyrics ${clockTime(d.lyricsMs)} = Spotify ${clockTime(Math.max(0, d.spotifyMs))} ${sec(d.addedMs, true)} · set by ${d.setBy}${d.holdingSeek ? ' · holding tap' : ''}${settings.offsetMs ? ` · offset setting ${sec(settings.offsetMs, true)}` : ''}`,
     `Replies ${list(d.residualsMs, true)} · took ${pb?.uncertaintyMs != null ? Math.round(pb.uncertaintyMs * 2) : '–'} ms · slow ${d.ignoredReplies} · stamp ${sec(state.nudger?.stampGap(pb) ?? null)}`,
-    `Song ${d.startedByPlayer ? 'started on player' : 'first seen/started here'} · change ${sec(d.changeMs)} · fixes ${d.steps.length ? d.steps.map((x) => `${sec(x.deltaMs, true)}@${clockTime(x.atMs)}`).join(' ') : 'none'}`,
+    `Song ${d.startedByPlayer ? 'started on player' : 'first seen/started here'} · change ${sec(d.changeMs)} · fixes ${d.steps.length ? d.steps.map((x) => `${sec(x.deltaMs, true)}@${clockTime(x.atMs)}${x.kept ? '(kept)' : ''}`).join(' ') : 'none'}`,
     `Player delay ${sec(d.playerDelayMs)} [${list(readTimes(KEY_PLAYER_DELAYS))}]${stats.lastMeasure?.error ? ` failed: ${stats.lastMeasure.error}` : ''} · change ${sec(d.usualChangeMs)} [${list(d.changeTimes)}] · skip ${sec(d.usualLateStartMs)} [${list(d.lateStarts)}]`,
     `Polls ${stats.polls} ok / ${stats.failed} failed / ${stats.limited} limited${stats.lastError ? ` (${stats.lastError})` : ''} · control ${control}`,
-    n ? `Nudge asked ${n.sent} · refreshed ${n.answered} · corrected ${n.corrected}${n.failed ? ` · failed ${n.failed}` : ''}` : 'Nudge off',
+    n ? `Nudge songs ${n.sent} · answered ${n.answered} · moved forward ${n.forward} / back ${n.back}${n.failed ? ` · failed ${n.failed}` : ''}` : 'Nudge off',
+    // Shown only when the car's browser isn't recognised, so the detection can be fixed.
+    isTeslaBrowser() ? null : `UA ${navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 150)}`,
   ];
   if (n?.songs.length) {
-    lines.push('Songs: change · added · stamp · nudge · stamp after');
+    lines.push('Songs: change · added at start · nudge answers (s)');
     for (const e of n.songs.slice(0, 4)) {
-      const nudge = e.error ? 'failed' : !e.sent ? 'not sent' : e.answered ? sec(e.shiftMs, true) : e.answered === false ? 'no answer' : 'waiting';
-      lines.push(`${e.track.slice(0, 14).padEnd(14)} ${sec(e.changeMs)} · ${sec(e.addedMs, true)} · ${sec(e.stampMs)} · ${nudge} · ${sec(e.stampAfterMs ?? null)}`);
+      const nudge = e.shifts.length ? list(e.shifts, true) : e.error ? 'failed' : !e.sent ? 'not sent' : e.answered === false ? 'no answer' : 'waiting';
+      lines.push(`${e.track.slice(0, 16).padEnd(16)} ${sec(e.changeMs)} · ${sec(e.addedMs, true)} · ${nudge}${e.tries > e.shifts.length ? ` (${e.tries} sent)` : ''}`);
     }
   }
   box.textContent = lines.filter((l) => l !== null).join('\n');
@@ -1245,13 +1247,6 @@ async function checkConnection() {
     }
     nodes.push(list);
     if (info.error) nodes.push(para(t('conn.error', { msg: info.error.message })));
-    // The re-report experiment (nudge.js): what the car has done with it so far.
-    const n = state.nudger?.summary();
-    if (n && n.sent + n.failed > 0) {
-      const secs = n.shiftsMs.map((ms) => (ms / 1000).toFixed(1)).join(', ');
-      nodes.push(para(t('conn.nudge', { sent: n.sent, answered: n.answered, corrected: n.corrected }) + (secs ? ` ${t('conn.nudgeShifts', { secs })}` : '')));
-      if (n.failed) nodes.push(para(t('conn.nudgeFailed', { failed: n.failed, msg: n.lastError || '' })));
-    }
     nodes.push(para(t('conn.carHint'), 'note'));
     box.replaceChildren(...nodes);
   } catch (e) {

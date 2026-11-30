@@ -27,6 +27,12 @@
 //     was) and is then added whenever the timeline comes from the player's own reports.
 //     After a command from this page (seek, skip, play) Spotify set the timeline itself,
 //     so nothing is added until the player reports again.
+//   - Each report from the player reaches Spotify with its own delay (a fraction of a
+//     second to several seconds), so Spotify's position is never ahead of the sound, only
+//     behind by that report's delay. nudge.js makes the player report again a few times
+//     per song. A re-report that puts Spotify's position *further back* just arrived
+//     later than the one before, so the lyrics keep the more advanced position; one that
+//     moves it forward is followed. The lyrics thus settle on the best of several reports.
 //   - Replies that took seconds to arrive say what is playing but not precisely where, so
 //     they are not buffered (unless every reply is like that).
 //   - A tapped line is held until Spotify's timeline moves there.
@@ -48,6 +54,8 @@ const USUAL_CHANGE_MS = 1500; // assumed until a few song changes have been meas
 const LATE_CHANGE_MS = 1500; // a change this much slower than usual was heard about late
 const MIN_USUAL_MS = 300; // a usual delay smaller than this is treated as none
 const OWN_MS = 15_000; // a change this soon after our own command is ours
+const NUDGE_WINDOW_MS = 10_000; // a change this soon after a nudge is the player re-reporting
+const MAX_HOLD_MS = 4000; // a re-report can be this much later than the last; more is a real rewind
 
 export class PlaybackSync {
   /**
@@ -70,6 +78,7 @@ export class PlaybackSync {
     this.ignored = 0; // replies too slow to place the position (for the debug readout)
     this.steps = []; // this song's steps of Spotify's timeline (for the debug readout)
     this.pendingSeek = null;
+    this.nudgedAt = null; // when the player was last asked to report again (nudge.js)
     this.ownChangeAt = null; // when this page last asked for another song
     this.touchedAt = null; // when this page last sent any command (seek, play, pause, skip)
     this.lateStarts = lateStarts.filter((v) => Number.isFinite(v) && v >= 0 && v < MAX_DELAY_MS).slice(-DELAYS_KEPT);
@@ -148,15 +157,9 @@ export class PlaybackSync {
     this.ownChangeAt = this.touchedAt = this.now();
   }
 
-  /**
-   * The player has just reported afresh (see nudge.js): Spotify's timeline is where the
-   * song really is, so nothing needs adding to it.
-   */
-  trustSpotify() {
-    if (this.pendingSeek) return;
-    this.offset = 0;
-    this.fresh = true;
-    this.#apply();
+  /** The player has just been asked to report again (nudge.js). */
+  noteNudge() {
+    this.nudgedAt = this.now();
   }
 
   /** The user tapped a line: show it now and hold it until Spotify confirms. */
@@ -268,7 +271,10 @@ export class PlaybackSync {
     const high = sorted[n >> 1];
     if (high - low > AGREE_MS) return;
     const middle = (low + high) / 2;
-    if (Math.abs(middle - current) > DEADBAND_MS) this.#moveTo(middle, at);
+    if (Math.abs(middle - current) <= DEADBAND_MS) return;
+    // After a nudge this is the player re-reporting: keep the more advanced position.
+    if (this.#reReporting()) this.#keepBest(middle - current);
+    this.#moveTo(middle, at);
   }
 
   /**
@@ -374,8 +380,29 @@ export class PlaybackSync {
     this.onChangeTime?.([...this.changeTimes]);
   }
 
+  /** Was the player asked to report again a moment ago (and is this its timeline)? */
+  #reReporting() {
+    return this.sp.playing && !this.pendingSeek && this.nudgedAt !== null && this.now() - this.nudgedAt < NUDGE_WINDOW_MS;
+  }
+
+  /**
+   * Spotify's timeline is about to move by `delta` because the player reported again.
+   * Its position is only ever behind the sound, so the lyrics stay on the more advanced
+   * of the two: a move back is made up for, a move forward uses up what was being added.
+   */
+  #keepBest(delta) {
+    this.offset = Math.max(0, this.offset - delta);
+  }
+
   /** Spotify's timeline stepped by `delta` ms to `origin`, as two samples agree. */
   #step(delta, origin, at) {
+    if (this.#reReporting() && delta > -MAX_HOLD_MS && delta < MAX_DELAY_MS) {
+      this.steps.push({ deltaMs: Math.round(delta), atMs: Math.round(this.clock.position(at)), kept: delta < 0 });
+      if (this.steps.length > 5) this.steps.shift();
+      this.#keepBest(delta);
+      this.#moveTo(origin, at);
+      return;
+    }
     const caughtUp = delta > 0 && delta < MAX_DELAY_MS && this.sp.playing;
     if (caughtUp) {
       // The player reported again and Spotify's timeline is now where the song really is.

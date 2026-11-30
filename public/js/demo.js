@@ -179,6 +179,8 @@ export function createDemo({ now = () => performance.now(), latencyMs = 40, repo
     }
   }
   // Spotify's "state last changed" timestamp, as in the real API.
+  const ANSWER_DELAYS = [1.3, 0.1, 0.6]; // of the lag: a slower report, a quick one, a middling one
+  let answers = 0;
   let stateAt = Date.now();
   const stamp = () => (stateAt = Date.now());
 
@@ -223,10 +225,19 @@ export function createDemo({ now = () => performance.now(), latencyMs = 40, repo
         sampledAt: now(),
       };
     },
+    // The "car" reports again, and that report takes its own time to reach Spotify, which
+    // then counts the position from when it heard: sometimes later than the report before
+    // (Spotify's position falls further back), sometimes sooner (it catches up).
     async setRepeat() {
-      await sleep(300);
-      reported = snapshot();
-      stamp();
+      if (!reportLagMs) return;
+      const delay = reportLagMs * ANSWER_DELAYS[answers++ % ANSWER_DELAYS.length];
+      const snap = snapshot();
+      const v = version;
+      setTimeout(() => {
+        if (v !== version) return;
+        reported = { ...snap, baseAt: snap.baseAt + delay }; // the truth, counted `delay` late
+        stamp();
+      }, delay);
     },
     async play() {
       if (!playing) {
