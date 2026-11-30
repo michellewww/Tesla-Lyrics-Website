@@ -62,7 +62,7 @@ const TOOLBAR_OFFSET_STEP = 250;
 const settings = loadSettings(storage);
 // Decides which of Spotify's (late, noisy) position reports to follow; see sync.js.
 const HAS_CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
-const KEY_LATE_STARTS = 'sync:late_starts';
+const KEY_LATE_STARTS = 'sync:report_delays'; // (the older 'sync:late_starts' held inflated values)
 const clock = new PlaybackSync({
   lateStarts: DEMO ? [] : readLateStarts(),
   onLateStart: (list) => !DEMO && storage.setItem(KEY_LATE_STARTS, JSON.stringify(list)),

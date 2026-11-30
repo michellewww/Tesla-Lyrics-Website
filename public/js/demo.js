@@ -164,12 +164,18 @@ export function createDemo({ now = () => performance.now(), latencyMs = 40, repo
   // reportLagMs (?demo&lag=5) mimics a car's Spotify: Spotify's servers hear about each
   // change that much later, and then count the position from when they heard, so the
   // reported position runs behind too. Until then they keep reporting the old state.
+  // A few seconds later the player reports again and Spotify catches up with the truth.
   const snapshot = () => ({ index, baseMs, baseAt, playing });
   let reported = snapshot();
+  let version = 0;
   function changed() {
     const snap = snapshot();
+    const v = ++version;
     if (!reportLagMs) reported = snap;
-    else setTimeout(() => (reported = { ...snap, baseAt: now() }), reportLagMs);
+    else {
+      setTimeout(() => (reported = { ...snap, baseAt: now() }), reportLagMs);
+      setTimeout(() => v === version && (reported = snap), reportLagMs + 6000);
+    }
   }
 
   function advanceIfEnded() {

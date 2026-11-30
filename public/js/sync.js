@@ -1,58 +1,63 @@
-// Keeps the lyrics in step with Spotify's reports without jumping back and forth.
+// Keeps the lyrics in step with what Spotify reports, judged on groups of reports.
 //
-// Spotify's servers only know what a car's Spotify tells them, and Tesla's reports
-// arrive a few seconds late and a little noisy. This layer decides which reports to trust:
-//   - Small differences are judged on the median of the last few reports, so one noisy
-//     report never moves the lyrics. Catching up (we're behind) needs two agreeing
-//     reports; moving back (we're ahead) needs three.
-//   - When a song plays to its end, the next one started right then — even though Spotify
-//     hears about it late and counts its position from that later moment. That gap is kept
-//     as an offset, so the lyrics stay on time instead of lagging the whole song.
-//   - A skip on the car's own controls is heard about just as late, but there is no way to
-//     see when it really happened. So the delay measured at song ends (and when Spotify
-//     later catches up) is remembered, and the usual delay is applied to such skips.
-//   - A big difference (a seek or rewind in the car) is followed once two replies in a row
-//     agree on it; a single reply with a bad timestamp is ignored.
+// Spotify's servers only know what a car's Spotify tells them, and Tesla's reports arrive
+// late and a little noisy. Each reply from Spotify is one sample of "where the song is".
+// This layer keeps a short buffer of the latest samples and follows what they agree on:
+//
+//   - Spotify's timeline is the middle (median) of the buffered samples. One reply with a
+//     bad timestamp never moves the lyrics, and small noise averages out.
+//   - When the two newest samples agree with each other but not with the timeline — a
+//     seek, a rewind, or Spotify catching up — the timeline steps there, forwards or
+//     backwards, and the older samples are dropped. So the lyrics correct themselves in
+//     either direction within about two replies.
+//   - Spotify counts a new song from the moment it *hears* about it, which from a car is a
+//     few seconds after it really started. Later the car reports again and Spotify's
+//     timeline steps forward to the truth. The size of that step is the car's reporting
+//     delay, measured from Spotify's own numbers. The usual delay is added at the start of
+//     the next songs, and dropped the moment Spotify catches up (its timeline is then the
+//     truth, whether we had added too much or too little).
+//   - Nothing is carried from this layer's own guesses into the next song: delays are only
+//     measured between Spotify's timelines, so an error cannot build up song after song.
 //   - Replies that took seconds to arrive say what is playing but not precisely where, so
-//     they don't move the lyrics (unless every reply is like that).
+//     they are not buffered (unless every reply is like that).
 //   - A tapped line is held until Spotify's timeline moves there.
 import { PlaybackClock } from './clock.js';
 
-const BEHIND_MS = 250; // median says we're behind by more than this → catch up
-const AHEAD_MS = 400; // median says we're ahead by more than this → move back
-const BEHIND_REPORTS = 2; // reports needed before catching up
-const AHEAD_REPORTS = 3; // reports needed before moving back
-const WINDOW = 5; // recent reports the median is taken over
-const JUMP_MS = 1500; // we differ from Spotify by more than this → seek / rewind / catch-up
-const JUMP_AGREE_MS = 700; // ...if two replies in a row agree on it this closely
-const CATCH_UP_MS = 400; // a small "behind" this close to the late-start offset is Spotify catching up
+const BUFFER = 5; // samples kept (about 5 s at one poll a second)
+const AGREE_MS = 600; // two samples this close describe the same timeline
+const STEP_MS = 700; // the newest pair differs from the timeline by more than this → step
+const DEADBAND_MS = 150; // smaller differences than this are not worth moving for
+const JUMP_MS = 1500; // slack around a tapped seek, and around a song's end
 const IMPRECISE_MS = 600; // a reply whose timing is less certain than this can't place the position
 const IMPRECISE_RUN = 5; // ...unless this many in a row are like that
-const MAX_LATE_START_MS = 10_000; // how late Spotify may hear about a song that followed the last one
+const MAX_DELAY_MS = 10_000; // a forward step up to this size is Spotify catching up
+const LEARN_WINDOW_MS = 30_000; // ...and teaches the delay if it comes this early in a song
 const SEEK_HOLD_MS = 20_000; // how long a tapped line waits for Spotify to confirm it
-const LATE_STARTS_KEPT = 5; // measured late starts the usual delay is taken from
-const MIN_USUAL_LATE_MS = 300; // a usual delay smaller than this is treated as none
-const OWN_CHANGE_MS = 15_000; // a song change this soon after our own command is ours
-const CATCH_UP_LEARN_MS = 20_000; // Spotify catching up this early in a song shows its delay
+const DELAYS_KEPT = 5; // measured delays the usual one is taken from
+const MIN_USUAL_MS = 300; // a usual delay smaller than this is treated as none
+const OWN_MS = 15_000; // a change this soon after our own command is ours
 
 export class PlaybackSync {
   /**
-   * `lateStarts`: delays measured on earlier visits (see `onLateStart`), so the first skip
-   * of a drive is already timed right. `onLateStart(list)` is called when one is measured.
+   * `lateStarts`: reporting delays measured on earlier visits (see `onLateStart`), so the
+   * first song change of a drive is already timed right. `onLateStart(list)` is called
+   * when one is measured.
    */
   constructor({ now = () => performance.now(), lateStarts = [], onLateStart = null } = {}) {
     this.now = now;
-    this.lateStarts = lateStarts.filter((v) => Number.isFinite(v) && v >= 0 && v < MAX_LATE_START_MS).slice(-LATE_STARTS_KEPT);
-    this.onLateStart = onLateStart;
-    this.ownChangeAt = null; // when this page last asked Spotify to change song
-    this.clock = new PlaybackClock({ now });
+    this.clock = new PlaybackClock({ now }); // what the lyrics follow: Spotify's timeline + offset
     this.trackId = null;
-    this.offset = 0; // ms the song really is ahead of what Spotify reports (late start)
-    this.diffs = []; // recent (Spotify − us) differences, ms
-    this.jump = null; // a big difference seen once, waiting for a second reply to agree
-    this.start = null; // { endedAt, precise, byPlayer, at }: how the current song's start was timed
+    this.sp = { ms: 0, at: now(), playing: false }; // Spotify's timeline, as agreed by the buffer
+    this.offset = 0; // ms the song really is ahead of Spotify's timeline (late start)
+    this.buffer = []; // recent samples of Spotify's timeline, as origins (position − time)
+    this.fresh = false; // Spotify's timeline has caught up with the player on this song
+    this.start = null; // how the current song's start was seen
     this.impreciseRun = 0;
-    this.pendingSeek = null; // { target, at }
+    this.pendingSeek = null;
+    this.ownChangeAt = null; // when this page last asked for another song
+    this.touchedAt = null; // when this page last sent any command (seek, play, pause, skip)
+    this.lateStarts = lateStarts.filter((v) => Number.isFinite(v) && v >= 0 && v < MAX_DELAY_MS).slice(-DELAYS_KEPT);
+    this.onLateStart = onLateStart;
   }
 
   position(at) {
@@ -71,19 +76,20 @@ export class PlaybackSync {
   get usualLateStart() {
     if (!this.lateStarts.length) return 0;
     const usual = median(this.lateStarts);
-    return usual >= MIN_USUAL_LATE_MS ? usual : 0;
+    return usual >= MIN_USUAL_MS ? usual : 0;
   }
 
   /** This page is about to change the song itself: Spotify hears of that at once. */
   expectChange() {
-    this.ownChangeAt = this.now();
+    this.ownChangeAt = this.touchedAt = this.now();
   }
 
   /** The user tapped a line: show it now and hold it until Spotify confirms. */
   seek(ms) {
     const at = this.now();
+    this.touchedAt = at;
     // Where Spotify's (not yet updated) timeline will keep pointing until the seek lands.
-    const from = this.#predicted(at) - this.offset;
+    const from = this.#spotifyAt(at);
     const wasPlaying = this.clock.playing;
     this.clock.seek(ms);
     this.pendingSeek = { target: Math.max(0, ms), at, from, wasPlaying, other: null };
@@ -92,16 +98,23 @@ export class PlaybackSync {
 
   /** The seek command failed: trust Spotify again (unless a newer seek replaced it). */
   cancelSeek(seek) {
-    if (!seek || this.pendingSeek === seek) this.pendingSeek = null;
+    if (seek && this.pendingSeek !== seek) return;
+    this.pendingSeek = null;
+    this.#apply(); // back onto Spotify's timeline
   }
 
+  /** The user pressed play or pause here: show it at once. */
   setPlaying(playing) {
+    const at = this.now();
+    this.touchedAt = at;
+    this.sp = { ms: this.#spotifyAt(at), at, playing };
+    this.buffer = [];
     this.clock.setPlaying(playing);
   }
 
   /** Spotify has nothing playing. */
   stop() {
-    this.clock.setPlaying(false);
+    if (this.clock.playing) this.setPlaying(false);
   }
 
   /**
@@ -120,185 +133,206 @@ export class PlaybackSync {
     this.impreciseRun = precise ? 0 : this.impreciseRun + 1;
     if (this.impreciseRun >= IMPRECISE_RUN) precise = true;
 
-    // A tapped line. The car applies the seek some time after the tap, so accept any
-    // position the target could have reached since then. Until that shows up, keep the
-    // tapped line while Spotify still reports the old timeline.
     if (this.pendingSeek) {
-      const ps = this.pendingSeek;
-      const elapsed = at - ps.at;
-      const slack = JUMP_MS + uncertaintyMs;
-      const wanted = ps.target + (isPlaying ? elapsed : 0);
-      const done = () => {
-        this.pendingSeek = null;
-        this.offset = 0;
-        this.#forget();
-      };
-      const followPlayState = () => {
-        if (isPlaying !== this.clock.playing) this.clock.setPlaying(isPlaying);
-      };
-      if (progressMs >= ps.target - slack && progressMs <= wanted + slack) {
-        done(); // the seek landed (maybe late): go with where Spotify says it is now
-        if (!isPlaying || (precise && Math.abs(progressMs - wanted) > BEHIND_MS)) this.#set(progressMs, at, isPlaying);
-        else followPlayState();
-        return;
-      }
-      if (this.now() - ps.at < SEEK_HOLD_MS) {
-        const stale = Math.abs(progressMs - (ps.from + (ps.wasPlaying ? elapsed : 0))) < slack;
-        if (stale || !precise) {
-          followPlayState();
-          return;
-        }
-        // Neither the old timeline nor our seek: something else happened (a seek on the
-        // car's own controls). Follow it once two replies agree.
-        const origin = progressMs - (isPlaying ? at : 0);
-        const seen = ps.other;
-        ps.other = origin;
-        if (seen === null || Math.abs(seen - origin) > JUMP_AGREE_MS) {
-          followPlayState();
-          return;
-        }
-      }
-      done();
-      if (precise) this.#set(progressMs, at, isPlaying);
-      else followPlayState();
+      this.#reportDuringSeek(progressMs, at, isPlaying, precise, uncertaintyMs);
       return;
     }
 
-    // Paused or resumed. Spotify's position at such a change is fresh from the player, so
-    // a late-start offset no longer applies. A paused position is exact however slow the
-    // reply was.
+    // Paused or resumed. Spotify's position at such a change comes straight from the
+    // player, so a late-start offset no longer applies. A paused position is exact
+    // however slow the reply was.
     if (isPlaying !== this.clock.playing) {
       this.offset = 0;
-      if (!isPlaying || precise) this.#set(progressMs, at, isPlaying);
-      else this.clock.setPlaying(true);
-      this.#forget();
+      this.fresh = false;
+      this.buffer = [];
+      if (!isPlaying || precise) this.#follow(progressMs, at, isPlaying);
+      else this.#follow(this.#spotifyAt(at), at, true); // resumed, place unknown: carry on from here
       return;
     }
 
-    // A slow reply says what is playing, but not precisely where: don't move for it.
+    // A slow reply says what is playing, but not precisely where: don't buffer it.
     if (!precise) return;
 
     // The song was first seen through a slow reply: time it properly now.
     if (this.start && !this.start.precise) {
       this.start.precise = true;
-      this.offset = this.#lateStart(progressMs, at, isPlaying, true);
-      this.#forget();
-      this.#set(progressMs + this.offset, at, isPlaying);
+      this.offset = this.#startOffset(progressMs, at, isPlaying, true);
+      this.buffer = [originOf(progressMs, at, isPlaying)];
+      this.#follow(progressMs, at, isPlaying);
       return;
     }
 
-    // Compare against where the clock would be without stopping at the song's end, so a
-    // repeat or a rewind from the end reads as the same jump in consecutive replies.
-    const predicted = this.#predicted(at);
+    // The lyrics reached the song's end and Spotify is still near it: waiting for what's next.
     const duration = this.clock.durationMs;
-    if (predicted >= duration && progressMs >= duration - JUMP_MS) return; // ended; waiting for what's next
-    const diff = progressMs + this.offset - predicted; // > 0: we're behind
+    if (this.#spotifyAt(at) + this.offset >= duration && progressMs >= duration - JUMP_MS) return;
 
-    // A big difference is a seek, a rewind, or Spotify catching up — or one reply with a
-    // bad timestamp. Only believe it when the next reply says the same.
-    if (Math.abs(diff) > JUMP_MS) {
-      const seen = this.jump;
-      this.jump = { diff };
-      if (!seen || Math.abs(seen.diff - diff) > JUMP_AGREE_MS) return;
-      // Spotify's timeline leaping forward early in a song is it catching up with a start
-      // it heard about late: the size of the leap is that delay.
-      const s = this.start;
-      if (s && !s.own && diff > 0 && diff < MAX_LATE_START_MS && at - s.at < CATCH_UP_LEARN_MS) this.#learn(diff);
-      if (this.offset > 0 && Math.abs(diff - this.offset) < JUMP_MS) {
-        // Spotify caught up with the late start we were covering: same place, no move.
-        this.offset = 0;
-      } else {
-        this.offset = 0;
-        this.#set(progressMs, at, isPlaying);
-      }
-      this.#forget();
-      return;
-    }
-    this.jump = null;
+    this.buffer.push(originOf(progressMs, at, isPlaying));
+    if (this.buffer.length > BUFFER) this.buffer.shift();
+    const n = this.buffer.length;
+    const current = originOf(this.sp.ms, this.sp.at, this.sp.playing);
 
-    // Small differences: act on the median of recent reports, never on a single one.
-    this.diffs.push(diff);
-    if (this.diffs.length > WINDOW) this.diffs.shift();
-    const typical = median(this.diffs);
-    const n = this.diffs.length;
-    if ((typical > BEHIND_MS && n >= BEHIND_REPORTS) || (typical < -AHEAD_MS && n >= AHEAD_REPORTS)) {
-      if (this.offset > 0 && Math.abs(typical - this.offset) < CATCH_UP_MS) {
-        this.offset = 0; // Spotify caught up with a short late start: no move
-      } else {
-        this.#set(predicted + typical, at, isPlaying);
+    // The two newest samples agree with each other but not with the timeline: it moved
+    // (a seek, a rewind, a repeat, or Spotify catching up). Step there and start afresh.
+    if (n >= 2 && Math.abs(this.buffer[n - 1] - this.buffer[n - 2]) <= AGREE_MS) {
+      const pair = (this.buffer[n - 1] + this.buffer[n - 2]) / 2;
+      if (Math.abs(pair - current) > STEP_MS) {
+        this.buffer = this.buffer.slice(-2);
+        this.#step(pair - current, pair, at);
+        return;
       }
-      this.diffs = this.diffs.map((d) => d - typical); // same reports, measured from the new state
     }
+
+    // Otherwise follow the middle of the buffer, as long as other samples back it up.
+    // Two samples that disagree have no middle worth following: wait for a third.
+    if (n < 2) return;
+    const sorted = [...this.buffer].sort((x, y) => x - y);
+    const low = sorted[(n - 1) >> 1];
+    const high = sorted[n >> 1];
+    if (high - low > AGREE_MS) return;
+    const middle = (low + high) / 2;
+    if (Math.abs(middle - current) > DEADBAND_MS) this.#moveTo(middle, at);
+  }
+
+  /**
+   * A tapped line. The car applies the seek some time after the tap, so accept any
+   * position the target could have reached since then. Until that shows up, keep the
+   * tapped line while Spotify still reports the old timeline.
+   */
+  #reportDuringSeek(progressMs, at, isPlaying, precise, uncertaintyMs) {
+    const ps = this.pendingSeek;
+    const elapsed = at - ps.at;
+    const slack = JUMP_MS + uncertaintyMs;
+    const wanted = ps.target + (isPlaying ? elapsed : 0);
+    // Spotify's timeline is where the player is now: settle on it.
+    const settle = () => {
+      this.pendingSeek = null;
+      this.offset = 0;
+      this.fresh = true;
+      if (!isPlaying || precise) {
+        this.buffer = precise ? [originOf(progressMs, at, isPlaying)] : [];
+        this.#follow(progressMs, at, isPlaying);
+      } else {
+        // An imprecise reply can't place the position: keep the tapped line running.
+        this.buffer = [];
+        if (isPlaying !== this.clock.playing) this.clock.setPlaying(isPlaying);
+        this.sp = { ms: this.clock.baseMs, at: this.clock.baseAt, playing: this.clock.playing };
+      }
+    };
+    const followPlayState = () => {
+      if (isPlaying !== this.clock.playing) this.clock.setPlaying(isPlaying);
+    };
+
+    if (progressMs >= ps.target - slack && progressMs <= wanted + slack) return settle(); // the seek landed (maybe late)
+    if (this.now() - ps.at < SEEK_HOLD_MS) {
+      const stale = Math.abs(progressMs - (ps.from + (ps.wasPlaying ? elapsed : 0))) < slack;
+      if (stale || !precise) return followPlayState();
+      // Neither the old timeline nor our seek: something else happened (a seek on the
+      // car's own controls). Follow it once two replies agree.
+      const origin = originOf(progressMs, at, isPlaying);
+      const seen = ps.other;
+      ps.other = origin;
+      if (seen === null || Math.abs(seen - origin) > AGREE_MS) return followPlayState();
+    }
+    return settle();
   }
 
   #startTrack(trackId, progressMs, at, isPlaying, durationMs, precise) {
-    // If the previous song just played to its end, this one started right then; Spotify
-    // may report it as having started later (it heard late). Keep that difference.
-    const prev = this.clock;
-    const followsOn = this.trackId !== null && prev.playing && Number.isFinite(prev.durationMs);
-    const own = this.ownChangeAt !== null && this.now() - this.ownChangeAt < OWN_CHANGE_MS;
+    // When Spotify's timeline of the previous song reaches its end. If that timeline had
+    // caught up with the player, this is when the song really ended and the new one began.
+    const prevDuration = this.clock.durationMs;
+    const endedAt = this.trackId !== null && this.sp.playing && Number.isFinite(prevDuration) ? this.sp.at + (prevDuration - this.sp.ms) : null;
+    const own = this.ownChangeAt !== null && this.now() - this.ownChangeAt < OWN_MS;
     this.ownChangeAt = null;
     this.start = {
-      endedAt: followsOn ? prev.baseAt + (prev.durationMs - prev.baseMs) : null,
-      precise,
       at,
-      own,
+      precise,
       // Changed on the player itself (not from this page, and not the first song we see).
       byPlayer: this.trackId !== null && !own,
+      endedAt: this.fresh ? endedAt : null,
     };
     this.trackId = trackId;
-    this.offset = this.#lateStart(progressMs, at, isPlaying, precise);
     this.pendingSeek = null;
     this.impreciseRun = 0;
-    this.#forget();
+    this.fresh = own; // our own command reaches Spotify's servers first
+    this.buffer = precise ? [originOf(progressMs, at, isPlaying)] : [];
     this.clock.trackId = trackId;
     this.clock.durationMs = durationMs > 0 ? durationMs : Infinity;
-    this.#set(progressMs + this.offset, at, isPlaying);
+    this.offset = this.#startOffset(progressMs, at, isPlaying, precise);
+    this.#follow(progressMs, at, isPlaying);
   }
 
   /**
    * How much later than it really started Spotify counts this song from (0 if n/a).
-   * Measured when the song followed the previous one's end; otherwise, for a skip on the
-   * player's own controls, the usual delay measured before.
+   * Measured when the song followed the previous one's end on a caught-up timeline;
+   * otherwise the usual delay measured before.
    */
-  #lateStart(progressMs, at, isPlaying, precise) {
-    const { endedAt, byPlayer } = this.start ?? {};
-    if (endedAt != null) {
+  #startOffset(progressMs, at, isPlaying, precise) {
+    const { byPlayer, endedAt } = this.start;
+    // Only a song the player itself just started: one picked up part-way was not.
+    if (!byPlayer || !isPlaying || progressMs >= MAX_DELAY_MS) return 0;
+    if (endedAt !== null) {
       const sinceEnd = at - endedAt;
       const late = sinceEnd - progressMs;
-      if (sinceEnd >= 0 && sinceEnd < MAX_LATE_START_MS + 5000 && late > -JUMP_MS && late < MAX_LATE_START_MS) {
+      if (sinceEnd >= 0 && sinceEnd < MAX_DELAY_MS + 5000 && late > -JUMP_MS && late < MAX_DELAY_MS) {
         const measured = Math.max(0, late);
         if (precise) this.#learn(measured);
         return measured;
       }
     }
-    // Only a song that is just starting: one picked up part-way was not a plain skip.
-    if (byPlayer && isPlaying && progressMs < MAX_LATE_START_MS) return this.usualLateStart;
-    return 0;
+    return this.usualLateStart;
   }
 
-  #learn(lateMs) {
-    this.lateStarts.push(Math.round(lateMs));
-    if (this.lateStarts.length > LATE_STARTS_KEPT) this.lateStarts.shift();
+  /** Spotify's timeline stepped by `delta` ms to `origin`, as two samples agree. */
+  #step(delta, origin, at) {
+    const caughtUp = delta > 0 && delta < MAX_DELAY_MS && this.sp.playing;
+    if (caughtUp) {
+      // The player reported again and Spotify's timeline is now where the song really is.
+      // Early in a song the player started, the size of the step is its reporting delay.
+      const s = this.start;
+      const touched = this.touchedAt !== null && this.now() - this.touchedAt < OWN_MS;
+      if (s?.byPlayer && at - s.at < LEARN_WINDOW_MS && !touched) this.#learn(delta);
+      this.fresh = true;
+    } else {
+      this.fresh = false; // a seek on the player: heard about late, like a new song
+    }
+    this.offset = 0;
+    this.#moveTo(origin, at);
+  }
+
+  #learn(delayMs) {
+    this.lateStarts.push(Math.round(delayMs));
+    if (this.lateStarts.length > DELAYS_KEPT) this.lateStarts.shift();
     this.onLateStart?.([...this.lateStarts]);
   }
 
-  /** The clock's position at `at`, not capped at the song's length. */
-  #predicted(at) {
-    const c = this.clock;
-    return c.baseMs + (c.playing ? at - c.baseAt : 0);
+  /** Spotify's timeline at `at`, not capped at the song's length. */
+  #spotifyAt(at) {
+    return this.sp.ms + (this.sp.playing ? at - this.sp.at : 0);
   }
 
-  #forget() {
-    this.diffs = [];
-    this.jump = null;
+  /** Take one report as Spotify's timeline. */
+  #follow(progressMs, at, playing) {
+    this.sp = { ms: progressMs, at, playing };
+    this.#apply();
   }
 
-  #set(position, at, playing) {
-    this.clock.baseMs = Math.max(0, position);
-    this.clock.baseAt = at;
-    this.clock.playing = playing;
+  /** Move Spotify's timeline to `origin` (anchored at `at`), keeping its play state. */
+  #moveTo(origin, at) {
+    this.sp = { ms: this.sp.playing ? origin + at : origin, at, playing: this.sp.playing };
+    this.#apply();
   }
+
+  /** The lyrics follow Spotify's timeline plus the late-start offset. */
+  #apply() {
+    this.clock.baseMs = Math.max(0, this.sp.ms + this.offset);
+    this.clock.baseAt = this.sp.at;
+    this.clock.playing = this.sp.playing;
+  }
+}
+
+/** A sample as a timeline: where position 0 falls on the local clock (the position itself when paused). */
+function originOf(progressMs, at, playing) {
+  return playing ? progressMs - at : progressMs;
 }
 
 function median(values) {

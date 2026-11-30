@@ -40,43 +40,6 @@ test('noisy reports never pull the lyrics backwards', () => {
   assert.ok(Math.abs(h.sync.position() - (10_000 + h.t)) < 600);
 });
 
-test('a song that follows on is counted from the moment the last one ended, despite a late report', () => {
-  const h = harness();
-  // Song A (30 s) plays to its end at t = 30 s.
-  for (let i = 0; i <= 30; i++) {
-    h.t = i * 1000;
-    h.report({ trackId: 'a', progressMs: h.t, durationMs: 30_000 });
-  }
-  // Spotify keeps reporting A (stuck at its end) until it hears about B 5 s late, at t = 35 s,
-  // and then counts B from 35 s.
-  for (let i = 31; i <= 35; i++) {
-    h.t = i * 1000;
-    h.report({ trackId: 'a', progressMs: 30_000, durationMs: 30_000 });
-  }
-  for (let i = 36; i <= 60; i++) {
-    h.t = i * 1000;
-    h.report({ trackId: 'b', progressMs: h.t - 35_000 + noise(i) });
-    const truth = h.t - 30_000;
-    assert.ok(Math.abs(h.sync.position() - truth) < 600, `at ${h.t}: ${h.sync.position()} vs ${truth}`);
-  }
-  // Later Spotify catches up with the truth: still no jump.
-  for (let i = 61; i <= 70; i++) {
-    h.t = i * 1000;
-    h.report({ trackId: 'b', progressMs: h.t - 30_000 });
-  }
-  assert.ok(Math.abs(h.sync.position() - (h.t - 30_000)) < 600);
-  assert.deepEqual(h.jumpsBack.filter((j) => j.t > 36_000), []);
-});
-
-test('a skip in the middle of a song is followed as reported (no guessing)', () => {
-  const h = harness();
-  h.t = 0;
-  h.report({ trackId: 'a', progressMs: 50_000 });
-  h.t = 5000;
-  h.report({ trackId: 'b', progressMs: 1000 });
-  assert.equal(h.sync.position(), 1000);
-});
-
 test('a rewind or seek in the car is followed as soon as a second reply agrees', () => {
   const h = harness();
   for (let i = 0; i <= 10; i++) {
@@ -124,20 +87,6 @@ test('a tapped line Spotify never confirms gives way after 20 s', () => {
   assert.equal(h.sync.position(), 21_000);
 });
 
-test('being ahead is corrected only when Spotify says so repeatedly', () => {
-  const h = harness();
-  h.report({ trackId: 'a', progressMs: 50_000 });
-  h.t = 1000;
-  h.report({ trackId: 'a', progressMs: 50_000 }); // one report 1 s behind us: ignored
-  assert.equal(h.sync.position(), 51_000);
-  h.t = 2000;
-  h.report({ trackId: 'a', progressMs: 51_000 });
-  assert.equal(h.sync.position(), 52_000); // two: still waiting
-  h.t = 3000;
-  h.report({ trackId: 'a', progressMs: 52_000 }); // third in a row: really ahead → move back
-  assert.equal(h.sync.position(), 52_000);
-});
-
 test('being behind is caught up once two reports agree', () => {
   const h = harness();
   h.report({ trackId: 'a', progressMs: 50_000 });
@@ -161,31 +110,18 @@ test('pause and resume follow Spotify', () => {
   assert.equal(h.sync.position(), 13_000);
 });
 
-test('with 2 s between reports, a late-reported next song is still counted from the real end', () => {
-  const h = harness();
-  for (let i = 0; i <= 30; i += 2) {
-    h.t = i * 1000;
-    h.report({ trackId: 'a', progressMs: h.t, durationMs: 30_000 });
-  }
-  for (let i = 32; i <= 36; i += 2) {
-    h.t = i * 1000;
-    h.report({ trackId: 'a', progressMs: 30_000, durationMs: 30_000 }); // stuck at the end
-  }
-  h.t = 38_000;
-  h.report({ trackId: 'b', progressMs: 2000 }); // heard about at 36 s, counted from then
-  assert.ok(Math.abs(h.sync.position() - 8000) < 300, String(h.sync.position()));
-});
-
 // Regression: while lyrics load slowly, the network or the browser stalls, and one reply
 // from Spotify gets a timestamp that is seconds off. That must not be mistaken for a seek.
 function followOn(h) {
+  // Song A: 40 s long, really at t + 10 s, so it ends at t = 30 s. Spotify starts 2 s
+  // behind and catches up at t = 4 s (so its timeline of A is known to be the truth).
   for (let i = 0; i <= 30; i++) {
     h.t = i * 1000;
-    h.report({ trackId: 'a', progressMs: h.t, durationMs: 30_000 });
+    h.report({ trackId: 'a', progressMs: h.t + (i < 4 ? 8000 : 10_000), durationMs: 40_000 });
   }
   for (let i = 31; i <= 35; i++) {
     h.t = i * 1000;
-    h.report({ trackId: 'a', progressMs: 30_000, durationMs: 30_000 });
+    h.report({ trackId: 'a', progressMs: 40_000, durationMs: 40_000 }); // stuck at the end
   }
   // Spotify hears about song B 5 s late and counts it from then; truth = t − 30 s.
   h.t = 36_000;
@@ -298,50 +234,9 @@ test('an older failed seek does not cancel a newer one', () => {
   assert.equal(h.sync.pendingSeek.target, 90_000);
 });
 
-test('pausing in the car drops a late-start offset', () => {
-  const h = harness();
-  followOn(h); // song B carries a 5 s offset
-  h.t = 45_000;
-  h.report({ trackId: 'b', progressMs: 10_000, isPlaying: false }); // exact paused position
-  assert.equal(h.sync.position(), 10_000);
-  h.t = 50_000;
-  h.report({ trackId: 'b', progressMs: 10_000, isPlaying: true });
-  h.t = 52_000;
-  h.report({ trackId: 'b', progressMs: 12_000 });
-  assert.ok(Math.abs(h.sync.position() - 12_000) < 300, String(h.sync.position()));
-});
-
 // A skip on the car's own controls: Spotify hears about it late and counts the new song
 // from then, and nothing shows when it really happened. The delay measured at song ends
 // is reused for it.
-test('a car skip is timed with the delay measured when a song last ended', () => {
-  const h = harness();
-  followOn(h); // B really started at 30 s; Spotify heard 5 s late
-  for (let i = 37; i <= 50; i++) {
-    h.t = i * 1000;
-    h.report({ trackId: 'b', progressMs: h.t - 35_000 });
-  }
-  assert.equal(h.sync.usualLateStart, 5000);
-  // Skip to C at t = 50 s; Spotify keeps reporting B until 55 s, then counts C from 55 s.
-  for (let i = 51; i <= 55; i++) {
-    h.t = i * 1000;
-    h.report({ trackId: 'b', progressMs: h.t - 35_000 });
-  }
-  for (let i = 56; i <= 70; i++) {
-    h.t = i * 1000;
-    h.report({ trackId: 'c', progressMs: h.t - 55_000 + noise(i) });
-    const truth = h.t - 50_000;
-    assert.ok(Math.abs(h.sync.position() - truth) < 600, `at ${h.t}: ${h.sync.position()} vs ${truth}`);
-  }
-  // Spotify catches up with the truth later: no move.
-  for (let i = 71; i <= 80; i++) {
-    h.t = i * 1000;
-    h.report({ trackId: 'c', progressMs: h.t - 50_000 });
-  }
-  assert.ok(Math.abs(h.sync.position() - (h.t - 50_000)) < 600);
-  assert.deepEqual(h.jumpsBack.filter((j) => j.t > 56_000), []);
-});
-
 test('a skip sent from this page is not shifted: Spotify hears of it at once', () => {
   const h = harness();
   followOn(h);
@@ -382,10 +277,127 @@ test('delays remembered from an earlier visit are used and new ones handed back'
   assert.equal(saved, null);
 });
 
-test('Spotify catching up early in a song teaches the delay for the next skip', () => {
+
+// ---------- the buffer model: follow what a group of reports agrees on ----------
+
+test('one reply with a timestamp seconds off never moves the lyrics', () => {
+  const h = harness();
+  for (let i = 0; i <= 20; i++) {
+    h.t = i * 1000;
+    const off = i === 8 ? 3000 : i === 14 ? -2500 : 0;
+    h.report({ trackId: 'a', progressMs: 10_000 + h.t + off });
+    assert.ok(Math.abs(h.sync.position() - (10_000 + h.t)) < 200, `at ${h.t}: ${h.sync.position()}`);
+  }
+});
+
+test('lyrics that are ahead come back as soon as two reports agree on it', () => {
   const h = harness();
   h.report({ trackId: 'a', progressMs: 50_000 });
-  // Skip at 10 s, heard at 13 s: lyrics are 3 s late until Spotify catches up at 20 s.
+  h.t = 1000;
+  h.report({ trackId: 'a', progressMs: 49_500 }); // one report says we are 1.5 s ahead: wait
+  assert.equal(h.sync.position(), 51_000);
+  h.t = 2000;
+  h.report({ trackId: 'a', progressMs: 50_500 }); // a second agrees → move back
+  assert.equal(h.sync.position(), 50_500);
+  assert.equal(h.sync.usualLateStart, 0); // a step back is not a reporting delay
+});
+
+test('a small steady difference is followed through the middle of the buffer', () => {
+  const h = harness();
+  for (let i = 0; i <= 3; i++) {
+    h.t = i * 1000;
+    h.report({ trackId: 'a', progressMs: 20_000 + h.t });
+  }
+  for (let i = 4; i <= 10; i++) {
+    h.t = i * 1000;
+    h.report({ trackId: 'a', progressMs: 20_000 + h.t - 500 + noise(i) / 4 }); // now 0.5 s behind us
+  }
+  assert.ok(Math.abs(h.sync.position() - (20_000 + h.t - 500)) < 200, String(h.sync.position()));
+});
+
+test('a song that follows on a caught-up timeline is counted from the moment the last one ended', () => {
+  const h = harness();
+  followOn(h); // B really started at t = 30 s; Spotify heard 5 s late
+  for (let i = 37; i <= 60; i++) {
+    h.t = i * 1000;
+    h.report({ trackId: 'b', progressMs: h.t - 35_000 + noise(i) });
+    const truth = h.t - 30_000;
+    assert.ok(Math.abs(h.sync.position() - truth) < 600, `at ${h.t}: ${h.sync.position()} vs ${truth}`);
+  }
+  // Later Spotify catches up with the truth: no jump.
+  for (let i = 61; i <= 70; i++) {
+    h.t = i * 1000;
+    h.report({ trackId: 'b', progressMs: h.t - 30_000 });
+  }
+  assert.ok(Math.abs(h.sync.position() - (h.t - 30_000)) < 300);
+  assert.deepEqual(h.jumpsBack.filter((j) => j.t > 36_000), []);
+  assert.ok(Math.abs(h.sync.usualLateStart - 5000) < 200, String(h.sync.usualLateStart));
+});
+
+// The bug this model replaces: each song's start was timed from where the *lyrics* had the
+// previous song ending, so a pause between songs (buffering) pushed the lyrics ahead, and
+// the error grew song after song.
+test('gaps between songs never build up: the lyrics are back on the truth once Spotify catches up', () => {
+  const h = harness();
+  const LEN = 20_000; // every song is 20 s long
+  const GAP = 1500; // the car takes 1.5 s to start each next song
+  const HEARD = 3000; // Spotify hears of a new song 3 s late...
+  const CATCH_UP = 8000; // ...and catches up 8 s into it
+  let start = 0; // when the current song really started
+  let worstAhead = 0;
+  for (let song = 0; song < 8; song++) {
+    const id = `s${song}`;
+    for (let t = start; t < start + LEN + GAP; t += 1000) {
+      h.t = t;
+      const real = t - start;
+      if (real < HEARD && song > 0) {
+        // Spotify still shows the previous song, stuck at its end.
+        h.report({ trackId: `s${song - 1}`, progressMs: LEN, durationMs: LEN });
+      } else {
+        const lateBy = real < CATCH_UP && song > 0 ? HEARD : 0;
+        h.report({ trackId: id, progressMs: Math.min(LEN, real - lateBy), durationMs: LEN });
+        if (real < LEN) worstAhead = Math.max(worstAhead, h.sync.position() - real);
+        // Two replies after Spotify catches up, the lyrics are on the truth.
+        if (real >= CATCH_UP + 2000 && real < LEN) assert.ok(Math.abs(h.sync.position() - real) < 300, `song ${song} at ${real}: ${h.sync.position()}`);
+      }
+    }
+    start += LEN + GAP;
+  }
+  // Never further ahead than one gap, however many songs have played.
+  assert.ok(worstAhead <= GAP + 300, `ahead by ${worstAhead}`);
+});
+
+test('a car skip is timed with the usual delay, and corrected when Spotify catches up', () => {
+  const h = harness();
+  followOn(h); // teaches a 5 s delay
+  for (let i = 37; i <= 50; i++) {
+    h.t = i * 1000;
+    h.report({ trackId: 'b', progressMs: h.t - 35_000 });
+  }
+  // Skip to C at t = 50 s. This time Spotify hears after only 3 s (t = 53 s).
+  for (let i = 51; i <= 53; i++) {
+    h.t = i * 1000;
+    h.report({ trackId: 'b', progressMs: h.t - 35_000 });
+  }
+  h.t = 54_000;
+  h.report({ trackId: 'c', progressMs: 1000 });
+  assert.equal(h.sync.position(), 6000); // usual 5 s added: 2 s ahead of the truth (4 s)
+  for (let i = 55; i <= 58; i++) {
+    h.t = i * 1000;
+    h.report({ trackId: 'c', progressMs: h.t - 53_000 });
+  }
+  // Spotify catches up (its timeline is now the truth): the lyrics come back to it.
+  for (let i = 59; i <= 62; i++) {
+    h.t = i * 1000;
+    h.report({ trackId: 'c', progressMs: h.t - 50_000 });
+  }
+  assert.ok(Math.abs(h.sync.position() - (h.t - 50_000)) < 100, String(h.sync.position()));
+});
+
+test('Spotify catching up early in a song teaches the delay for the next song change', () => {
+  const h = harness();
+  h.report({ trackId: 'a', progressMs: 50_000 });
+  // Skip at 10 s, heard at 13 s: the lyrics are 3 s late until Spotify catches up at 20 s.
   for (let i = 14; i <= 19; i++) {
     h.t = i * 1000;
     h.report({ trackId: 'b', progressMs: h.t - 13_000 });
@@ -399,4 +411,35 @@ test('Spotify catching up early in a song teaches the delay for the next skip', 
   h.t = 44_000; // skip at 40 s, heard at 43 s
   h.report({ trackId: 'c', progressMs: 1000 });
   assert.equal(h.sync.position(), 4000);
+});
+
+test('without anything measured, a new song simply follows what Spotify reports', () => {
+  const h = harness();
+  h.report({ trackId: 'a', progressMs: 50_000 });
+  h.t = 5000;
+  h.report({ trackId: 'b', progressMs: 1000 });
+  assert.equal(h.sync.position(), 1000);
+});
+
+test('pausing in the car drops the late-start offset', () => {
+  const h = harness();
+  followOn(h);
+  h.t = 37_000;
+  h.report({ trackId: 'b', progressMs: 2000 });
+  assert.ok(Math.abs(h.sync.position() - 7000) < 100);
+  h.t = 38_000;
+  h.report({ trackId: 'b', progressMs: 7600, isPlaying: false });
+  assert.equal(h.sync.position(), 7600);
+  h.t = 45_000;
+  assert.equal(h.sync.position(), 7600);
+});
+
+test('a failed tapped seek puts the lyrics back on Spotify\'s timeline', () => {
+  const h = harness();
+  h.report({ trackId: 'a', progressMs: 50_000 });
+  h.t = 1000;
+  const seek = h.sync.seek(120_000);
+  assert.equal(h.sync.position(), 120_000);
+  h.sync.cancelSeek(seek);
+  assert.equal(h.sync.position(), 51_000);
 });

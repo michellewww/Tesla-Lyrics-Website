@@ -60,7 +60,7 @@ LRCLIB ──(get → search → free-text search)──▶ lyrics ────�
 | `public/js/auth.js` | Authorization Code + PKCE login, token refresh (single-flight), logout |
 | `public/js/spotify.js` | `currently-playing`, play/pause/next/previous/seek; 401 → refresh + retry, 429 → back off |
 | `public/js/clock.js` | Interpolates playback position between polls |
-| `public/js/sync.js` | Decides which of Spotify's late, noisy position reports to follow (no jumping back) |
+| `public/js/sync.js` | Follows what a short buffer of Spotify's late, noisy position reports agrees on |
 | `public/js/lyrics.js` | LRCLIB lookup with fallbacks, picks Lyricsfile → LRC → plain, caches in localStorage |
 | `public/js/qq.js` | Optional backup: timed lyrics from QQ Music through the relay |
 | `public/js/netease.js` | Timed lyrics from NetEase Cloud Music through a public relay; asked first for Chinese songs |
@@ -191,12 +191,14 @@ The app is built for the car's Chromium-based browser:
   support it and has broken it in some updates.
 - **Reporting delay:** the car's Spotify tells Spotify's servers about changes a few seconds late, and Spotify
   then counts the position from when it heard. Commands *to* the car (skip or seek from the app) arrive quickly.
-  `public/js/sync.js` decides which of Spotify's reports to follow, so the lyrics don't jump back:
-  - small differences are judged on the median of recent reports;
-  - moving back needs three agreeing reports;
-  - a song that follows the previous one is counted from the moment that one ended;
-  - seeks and rewinds in the car are followed once two replies in a row agree, so one badly timed reply is ignored;
-  - replies that took seconds to arrive (slow network, busy page) don't move the lyrics;
+  `public/js/sync.js` keeps a short buffer of Spotify's latest replies (about five seconds) and follows what they
+  agree on:
+  - the lyrics follow the middle of the buffer, so one badly timed reply never moves them;
+  - when the two newest replies agree with each other but not with the rest (a seek, a rewind, or Spotify catching
+    up), the lyrics move there — forwards or backwards — and the older replies are dropped;
+  - when Spotify catches up shortly after a song starts, the size of that step is the car's reporting delay. The
+    usual delay is added at the start of the next songs and dropped as soon as Spotify catches up again;
+  - replies that took seconds to arrive (slow network, busy page) are left out of the buffer;
   - a tapped line is held until Spotify confirms it.
 
   A new song still appears only once Spotify reports it. To try it without a car, open `?demo&lag=5`.
