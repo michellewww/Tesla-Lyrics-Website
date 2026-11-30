@@ -456,8 +456,10 @@ function playThrough(h, heardLate, each) {
     for (let t = start; t < start + LEN; t += 1000) {
       h.t = t;
       const real = t - start;
-      if (real < late && song > 0) h.report({ trackId: `s${song - 1}`, progressMs: LEN, durationMs: LEN });
-      else {
+      if (real < late) {
+        // Spotify still shows the previous song, stuck at its end (nothing yet for the first).
+        if (song > 0) h.report({ trackId: `s${song - 1}`, progressMs: LEN, durationMs: LEN });
+      } else {
         h.report({ trackId: `s${song}`, progressMs: real - late, durationMs: LEN });
         each?.(song, real, h.sync.position());
       }
@@ -503,4 +505,65 @@ test('song-change times are remembered between visits', () => {
   assert.equal(h.sync.usualChangeTime, 1000);
   playThrough(h, [0, 1000]);
   assert.deepEqual(saved, [1000, 1000, 1000, 1000]);
+});
+
+// ---------- a measured, steady lateness of the player's reports ----------
+
+test('the measured player delay is added to timelines the player reported', () => {
+  const h = harness({ playerDelay: 1500 });
+  h.report({ trackId: 'a', progressMs: 50_000 }); // first seen: reported by the player
+  assert.equal(h.sync.position(), 51_500);
+  h.t = 5000;
+  h.report({ trackId: 'b', progressMs: 1000 }); // a skip on the player
+  assert.equal(h.sync.position(), 2500);
+  // Paused: the reported position is exact.
+  h.t = 6000;
+  h.report({ trackId: 'b', progressMs: 3600, isPlaying: false });
+  assert.equal(h.sync.position(), 3600);
+  // Resumed on the player: its report is late again.
+  h.t = 9000;
+  h.report({ trackId: 'b', progressMs: 3700 });
+  assert.equal(h.sync.position(), 5200);
+});
+
+test('nothing is added after this page set the position itself', () => {
+  const h = harness({ playerDelay: 1500 });
+  h.report({ trackId: 'a', progressMs: 50_000 });
+  h.t = 1000;
+  h.sync.seek(120_000); // tapped line
+  h.t = 2000;
+  h.report({ trackId: 'a', progressMs: 121_000 }); // Spotify confirms the seek
+  assert.equal(h.sync.position(), 121_000);
+  h.t = 6000;
+  h.report({ trackId: 'a', progressMs: 125_000 });
+  assert.equal(h.sync.position(), 125_000);
+  // A skip sent from this page: Spotify started the song itself.
+  h.sync.expectChange();
+  h.t = 7000;
+  h.report({ trackId: 'b', progressMs: 500 });
+  assert.equal(h.sync.position(), 500);
+  // The next song starts on the player by itself: late again.
+  h.t = 30_000;
+  h.report({ trackId: 'c', progressMs: 200, durationMs: 200_000 });
+  assert.ok(Math.abs(h.sync.position() - 1700) < 50, String(h.sync.position()));
+});
+
+test('song changes are judged the same with a player delay in place', () => {
+  const h = harness({ playerDelay: 1500 });
+  const late = [1500, 1500, 1500, 1500, 1500, 6000, 1500];
+  // Every report is 1.5 s late; song 5 is 6 s late. Lyrics should be on the truth throughout.
+  playThrough(h, late, (song, real, shown) => {
+    if (real < late[song] + 1000) return;
+    assert.ok(Math.abs(shown - real) < 400, `song ${song} at ${real}: ${shown}`);
+  });
+});
+
+test('setting a new player delay applies at once and restarts the song-change history', () => {
+  let saved = 'untouched';
+  const h = harness({ changeTimes: [1000, 1000, 1000], onChangeTime: (l) => (saved = l) });
+  h.report({ trackId: 'a', progressMs: 50_000 });
+  h.sync.setPlayerDelay(2000);
+  assert.equal(h.sync.position(), 52_000);
+  assert.deepEqual(saved, []);
+  assert.equal(h.sync.spotifyPosition(), 50_000);
 });

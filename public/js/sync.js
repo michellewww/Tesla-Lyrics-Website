@@ -21,6 +21,12 @@
 //   - A skip on the player's own controls has no end to measure from. If Spotify is ever
 //     seen catching up (its timeline stepping forward early in a song), the size of that
 //     step is remembered and used for such skips; otherwise they follow Spotify as reported.
+//   - Everything the player reports reaches Spotify a little late, so Spotify's position
+//     runs behind the sound by a steady amount. That amount can be measured (pause from
+//     here and compare where the player really stopped with where Spotify thought it
+//     was) and is then added whenever the timeline comes from the player's own reports.
+//     After a command from this page (seek, skip, play) Spotify set the timeline itself,
+//     so nothing is added until the player reports again.
 //   - Replies that took seconds to arrive say what is playing but not precisely where, so
 //     they are not buffered (unless every reply is like that).
 //   - A tapped line is held until Spotify's timeline moves there.
@@ -49,12 +55,14 @@ export class PlaybackSync {
    * first song change of a drive is already timed right. `onLateStart(list)` is called
    * when one is measured.
    */
-  constructor({ now = () => performance.now(), lateStarts = [], onLateStart = null, changeTimes = [], onChangeTime = null } = {}) {
+  constructor({ now = () => performance.now(), lateStarts = [], onLateStart = null, changeTimes = [], onChangeTime = null, playerDelay = 0 } = {}) {
     this.now = now;
     this.clock = new PlaybackClock({ now }); // what the lyrics follow: Spotify's timeline + offset
     this.trackId = null;
     this.sp = { ms: 0, at: now(), playing: false }; // Spotify's timeline, as agreed by the buffer
     this.offset = 0; // ms the song really is ahead of Spotify's timeline (late start)
+    this.playerDelay = Math.max(0, Number(playerDelay) || 0); // steady lateness of the player's reports, ms
+    this.serverSet = false; // the timeline was set by a command from this page, not a player report
     this.buffer = []; // recent samples of Spotify's timeline, as origins (position − time)
     this.fresh = false; // Spotify's timeline has caught up with the player on this song
     this.start = null; // how the current song's start was seen
@@ -103,7 +111,9 @@ export class PlaybackSync {
     return {
       spotifyMs: this.#spotifyAt(at),
       lyricsMs: this.clock.position(at),
-      addedMs: this.offset,
+      addedMs: this.#added(),
+      playerDelayMs: this.playerDelay,
+      setBy: this.serverSet ? 'this app' : 'player',
       residualsMs: this.buffer.map((o) => Math.round(o - current)),
       steps: this.steps,
       changeMs: this.start?.changeMs ?? null,
@@ -115,6 +125,22 @@ export class PlaybackSync {
       usualLateStartMs: this.usualLateStart,
       lateStarts: [...this.lateStarts],
     };
+  }
+
+  /** Spotify's own position at `at`, with nothing added (for measuring the player's delay). */
+  spotifyPosition(at = this.now()) {
+    return this.#spotifyAt(at);
+  }
+
+  /**
+   * Set the measured lateness of the player's reports. Song-change times seen so far
+   * were measured against the old value, so they start afresh.
+   */
+  setPlayerDelay(ms) {
+    this.playerDelay = Math.max(0, Number(ms) || 0);
+    this.changeTimes = [];
+    this.onChangeTime?.([]);
+    this.#apply();
   }
 
   /** This page is about to change the song itself: Spotify hears of that at once. */
@@ -159,6 +185,7 @@ export class PlaybackSync {
     this.sp = { ms: this.#spotifyAt(at), at, playing };
     this.buffer = [];
     this.clock.setPlaying(playing);
+    this.serverSet = true;
   }
 
   /** Spotify has nothing playing. */
@@ -195,6 +222,7 @@ export class PlaybackSync {
       this.offset = 0;
       this.fresh = false;
       this.buffer = [];
+      this.serverSet = this.#touchedRecently();
       if (!isPlaying || precise) this.#follow(progressMs, at, isPlaying);
       else this.#follow(this.#spotifyAt(at), at, true); // resumed, place unknown: carry on from here
       return;
@@ -214,7 +242,7 @@ export class PlaybackSync {
 
     // The lyrics reached the song's end and Spotify is still near it: waiting for what's next.
     const duration = this.clock.durationMs;
-    if (this.#spotifyAt(at) + this.offset >= duration && progressMs >= duration - JUMP_MS) return;
+    if (this.#spotifyAt(at) + this.#added() >= duration && progressMs >= duration - JUMP_MS) return;
 
     this.buffer.push(originOf(progressMs, at, isPlaying));
     if (this.buffer.length > BUFFER) this.buffer.shift();
@@ -258,6 +286,7 @@ export class PlaybackSync {
       this.pendingSeek = null;
       this.offset = 0;
       this.fresh = true;
+      this.serverSet = true;
       if (!isPlaying || precise) {
         this.buffer = precise ? [originOf(progressMs, at, isPlaying)] : [];
         this.#follow(progressMs, at, isPlaying);
@@ -290,7 +319,7 @@ export class PlaybackSync {
     // When the previous song reached its end, going by the timeline the lyrics followed.
     const prevDuration = this.clock.durationMs;
     const endedAt =
-      this.trackId !== null && this.sp.playing && Number.isFinite(prevDuration) ? this.sp.at + (prevDuration - this.sp.ms - this.offset) : null;
+      this.trackId !== null && this.sp.playing && Number.isFinite(prevDuration) ? this.sp.at + (prevDuration - this.sp.ms - this.#added()) : null;
     const own = this.ownChangeAt !== null && this.now() - this.ownChangeAt < OWN_MS;
     this.ownChangeAt = null;
     this.start = {
@@ -304,6 +333,7 @@ export class PlaybackSync {
     this.pendingSeek = null;
     this.impreciseRun = 0;
     this.steps = [];
+    this.serverSet = own;
     this.fresh = own; // our own command reaches Spotify's servers first
     this.buffer = precise ? [originOf(progressMs, at, isPlaying)] : [];
     this.clock.trackId = trackId;
@@ -351,13 +381,13 @@ export class PlaybackSync {
       // The player reported again and Spotify's timeline is now where the song really is.
       // Early in a song the player started, the size of the step is its reporting delay.
       const s = this.start;
-      const touched = this.touchedAt !== null && this.now() - this.touchedAt < OWN_MS;
-      if (s?.byPlayer && at - s.at < LEARN_WINDOW_MS && !touched) this.#learn(delta);
+      if (s?.byPlayer && at - s.at < LEARN_WINDOW_MS && !this.#touchedRecently()) this.#learn(delta);
       this.fresh = true;
     } else {
       this.fresh = false; // a seek on the player: heard about late, like a new song
     }
     this.steps.push({ deltaMs: Math.round(delta), atMs: Math.round(this.clock.position(at)), droppedMs: Math.round(this.offset) });
+    this.serverSet = this.#touchedRecently();
     if (this.steps.length > 5) this.steps.shift();
     this.offset = 0;
     this.#moveTo(origin, at);
@@ -386,9 +416,18 @@ export class PlaybackSync {
     this.#apply();
   }
 
-  /** The lyrics follow Spotify's timeline plus the late-start offset. */
+  #touchedRecently() {
+    return this.touchedAt !== null && this.now() - this.touchedAt < OWN_MS;
+  }
+
+  /** What the lyrics add to Spotify's timeline right now. A paused position is exact. */
+  #added() {
+    return this.offset + (this.sp.playing && !this.serverSet ? this.playerDelay : 0);
+  }
+
+  /** The lyrics follow Spotify's timeline plus what is known about its lateness. */
   #apply() {
-    this.clock.baseMs = Math.max(0, this.sp.ms + this.offset);
+    this.clock.baseMs = Math.max(0, this.sp.ms + this.#added());
     this.clock.baseAt = this.sp.at;
     this.clock.playing = this.sp.playing;
   }
