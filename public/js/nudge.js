@@ -24,6 +24,7 @@ const RETRY_AFTER_ERROR_MS = 2000;
 const COMMAND_MS = 250; // roughly how long the command takes to reach the player
 const MAX_GAP_MS = 1500; // the answer must be pinned down between two replies this close together
 const MAX_LATENCY_MS = 9000;
+const KEY_OFF = 'sync:nudge_off'; // until when requests are suspended (see suspend)
 
 export function createNudger({
   player,
@@ -50,6 +51,14 @@ export function createNudger({
   }
   let timer = null;
   let watching = null;
+  let lastSentAt = null;
+  let offUntil = 0; // wall-clock time until which no requests are sent
+  try {
+    offUntil = Number(storage?.getItem(KEY_OFF)) || 0;
+  } catch {
+    /* storage unavailable */
+  }
+  const suspended = () => wallClock() < offUntil;
   // How far Spotify's clock is from this device's (its timestamps minus ours), narrowed
   // down a little by every answer. Spotify stamps the moment it hears a report, so with
   // this the arrival is known exactly instead of "some time between two replies".
@@ -79,6 +88,7 @@ export function createNudger({
   const shiftOf = (e) => (Number.isFinite(e.shiftMs) ? e.shiftMs : e.shifts?.length ? e.shifts[e.shifts.length - 1] : null);
 
   async function nudge(track, entry) {
+    if (suspended()) return;
     const tries = (entry.tries || 0) + 1;
     try {
       const modes = await player.playbackModes();
@@ -86,6 +96,7 @@ export function createNudger({
       const sent = now();
       await player.setRepeat(modes.repeat);
       const done = now();
+      lastSentAt = done;
       onSent();
       note(entry, { sent: true, tries, error: undefined });
       watching = {
@@ -114,6 +125,7 @@ export function createNudger({
       if (!player?.playbackModes || !player.setRepeat || !track) return;
       cancel(timer);
       watching = null;
+      if (suspended()) return;
       const entry = open({
         at: wallClock(),
         track: track.name,
@@ -123,6 +135,27 @@ export function createNudger({
       });
       timer = schedule(() => nudge(track, entry), delayMs);
     },
+
+    /** How long ago the last request went out, ms (Infinity if none). */
+    sinceSent: () => (lastSentAt === null ? Infinity : now() - lastSentAt),
+
+    /**
+     * Stop sending requests for `ms`: playback vanished from Spotify's replies right
+     * after one, so they may be doing harm. Remembered across reloads.
+     */
+    suspend(ms) {
+      offUntil = wallClock() + ms;
+      cancel(timer);
+      watching = null;
+      try {
+        storage?.setItem(KEY_OFF, String(offUntil));
+      } catch {
+        /* not remembered across reloads, then */
+      }
+    },
+
+    /** Minutes left of a suspension (0 if none). */
+    suspendedFor: () => Math.max(0, Math.ceil((offUntil - wallClock()) / 60_000)),
 
     /** True while an answer is awaited. */
     waiting: () => Boolean(watching),
