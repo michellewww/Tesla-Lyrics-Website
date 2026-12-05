@@ -192,8 +192,8 @@ test('an answer the lyrics already agree with does not move them', () => {
   sync.applyAnswer({ progressMs: 49_700, sampledAt: 30_000 }, 600); // says 50.3 s: same thing, within timing error
   assert.equal(sync.position(), 50_000);
   t = 55_000;
-  sync.applyAnswer({ progressMs: 73_000, sampledAt: 55_000 }, 500); // says 73.5 s, not 75: really elsewhere
-  assert.equal(sync.position(), 73_500);
+  sync.applyAnswer({ progressMs: 76_500, sampledAt: 55_000 }, 500); // says 77.0 s, not 75: really elsewhere
+  assert.equal(sync.position(), 77_000);
 });
 
 test('a failed request is retried, and the failure is logged', async () => {
@@ -338,4 +338,14 @@ test('the Sync button anchors the lyrics on the exact paused position, whatever 
   for (clock.t = 7000; clock.t <= 30_000; clock.t += 1000) sync.report({ trackId: 'a', progressMs: 46_900 + (clock.t - 5000) - 3000, sampledAt: clock.t, isPlaying: true, durationMs: 300_000 });
   clock.t = 30_000;
   assert.ok(Math.abs(sync.position() - (46_900 + 25_000 - 400)) < 100, String(sync.position()));
+});
+
+test('an answer that puts Spotify further back than its timing explains cannot pull the lyrics back', () => {
+  let t = 0;
+  const sync = new PlaybackSync({ now: () => t });
+  for (t = 0; t <= 3000; t += 1000) sync.report({ trackId: 'a', progressMs: 20_000 + t, sampledAt: t, isPlaying: true, durationMs: 300_000 });
+  t = 5000;
+  // Spotify's position falls back 3 s, but the answer was (mis)timed as only 0.6 s late.
+  sync.applyAnswer({ progressMs: 22_000, sampledAt: 5000 }, 600);
+  assert.equal(sync.position(), 25_000); // at least where Spotify had it before
 });

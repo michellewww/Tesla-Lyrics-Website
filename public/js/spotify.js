@@ -147,8 +147,20 @@ export function createSpotify({ auth, fetchFn = (...a) => globalThis.fetch(...a)
 
   return {
     async nowPlaying() {
-      const timing = {};
-      const data = await api('GET', '/me/player/currently-playing', { query: { additional_types: 'episode' }, timing });
+      let timing = {};
+      let data = await api('GET', '/me/player/currently-playing', { query: { additional_types: 'episode' }, timing });
+      // This endpoint sometimes answers with nothing while music is playing. Before taking
+      // "nothing is playing" at its word, ask the fuller playback-state endpoint as well.
+      let via = null;
+      if (!data?.item) {
+        const second = {};
+        const state = await api('GET', '/me/player', { query: { additional_types: 'episode' }, timing: second }).catch(() => null);
+        if (state?.item) {
+          data = state;
+          timing = second;
+          via = 'player';
+        }
+      }
       // When did Spotify measure progress_ms? Somewhere between sending and receiving;
       // the midpoint of the request itself is the unbiased guess (a token refresh before
       // it is not counted). Don't assume the reply was instant: on a car's mobile
@@ -161,6 +173,7 @@ export function createSpotify({ auth, fetchFn = (...a) => globalThis.fetch(...a)
       pb.uncertaintyMs = Math.max(0, timing.received - timing.sent) / 2;
       // When the playing device last told Spotify its state (Spotify's own clock).
       pb.stateAt = data?.timestamp ?? null;
+      if (via) pb.via = via; // the first endpoint was empty: this came from the second
       return pb;
     },
     /** Repeat mode and the raw playback state, for the "nudge" experiment (nudge.js). */

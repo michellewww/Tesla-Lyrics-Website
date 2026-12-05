@@ -6,6 +6,7 @@ import { createQQLyrics } from './qq.js';
 import { createNeteaseLyrics } from './netease.js';
 import { createNudger } from './nudge.js';
 import { createEmptyGuard } from './empty.js';
+import { createEventLog } from './events.js';
 import { PlaybackSync } from './sync.js';
 import { findActiveIndex, withIntro } from './lrc.js';
 import { guessLang, lineSegments, segmentProgress } from './karaoke.js';
@@ -365,13 +366,16 @@ async function poll() {
     if (e instanceof RateLimitError) {
       stats.limited++;
       stats.lastWaitSec = e.retryAfterSec;
+      events.add(`Spotify turned the app away for ${e.retryAfterSec} s`);
     } else {
       stats.failed++;
       stats.lastError = String(e?.message || e).slice(0, 60);
+      events.add(`poll failed: ${stats.lastError}`);
     }
     state.failures++;
     setConnection(false);
-    delay = e instanceof RateLimitError ? e.retryAfterSec * 1000 : Math.min(30_000, 2000 * 2 ** (state.failures - 1));
+    // Back off, but not for long: while waiting the app can't see a song change.
+    delay = e instanceof RateLimitError ? e.retryAfterSec * 1000 : Math.min(8000, 1000 * 2 ** (state.failures - 1));
   }
   state.pollTimer = setTimeout(poll, delay);
 }
@@ -396,6 +400,8 @@ function setConnection(ok) {
 }
 
 const emptyGuard = createEmptyGuard();
+// Notable happenings, saved so they can be read back later in the Debug section.
+const events = createEventLog({ storage: DEMO ? null : storage });
 const NUDGE_OFF_MS = 12 * 60 * 60_000; // how long requests to the player stay off after one seemed to do harm
 
 function applyPlayback(pb) {
@@ -405,16 +411,21 @@ function applyPlayback(pb) {
     const verdict = emptyGuard.empty({ remainingMs: clock.remaining(), sinceCommandMs: state.nudger?.sinceSent() ?? Infinity });
     if (verdict.first) {
       stats.empties++;
+      events.add(`Spotify: nothing playing (${pb.active ? 'no item' : 'empty'}) - kept song`);
       // It began right after we asked the player to report: stop asking for a while.
       if (verdict.blamed) {
         stats.blamed++;
         state.nudger?.suspend(NUDGE_OFF_MS);
+        events.add('...right after a request to the player: requests off');
       }
     }
     if (verdict.hold) return;
+    events.add('still nothing: cleared the song');
   } else {
+    if (emptyGuard.holding()) events.add('song is back');
     emptyGuard.ok();
   }
+  if (pb.via) events.add('first endpoint empty, second had the song');
   state.active = pb.active;
   state.type = pb.type;
   state.isPlaying = pb.isPlaying;
@@ -445,6 +456,7 @@ function applyPlayback(pb) {
 // ---------- track, artwork, lyrics ----------
 
 function setTrack(track) {
+  events.add(track ? `song: ${track.name.slice(0, 26)}` : 'no song');
   state.track = track;
   state.lastSecond = -1;
   renderTrackText();
@@ -881,6 +893,7 @@ async function control(action, optimistic, confirmAfterMs = 600) {
     stats.lastControl = { at: Date.now(), ok: true };
   } catch (e) {
     stats.lastControl = { at: Date.now(), ok: false, msg: `${e?.status ?? ''} ${e?.message || e}`.trim().slice(0, 70) };
+    events.add(`control failed: ${stats.lastControl.msg}`);
     reportControlError(e);
   }
   pollSoon(confirmAfterMs);
@@ -1199,17 +1212,19 @@ function renderDebug() {
     `Sync button found Spotify behind by [${list(readTimes(KEY_PLAYER_DELAYS))}]${stats.lastMeasure?.error ? ` failed: ${stats.lastMeasure.error}` : ''} · usual change ${sec(d.usualChangeMs)} [${list(d.changeTimes)}]`,
     `Polls ${stats.polls} ok / ${stats.failed} failed / ${stats.limited} limited${stats.lastError ? ` (${stats.lastError})` : ''} · empty ${stats.empties}${stats.blamed ? ` (${stats.blamed} right after a request)` : ''}${emptyGuard.holding() ? ' · KEEPING SONG' : ''} · control ${control}`,
     state.nudger?.suspendedFor() ? `Requests to the player are OFF for ${state.nudger.suspendedFor()} more min: playback vanished right after one` : null,
-    n ? `Nudge songs ${n.sent} · answered ${n.answered} · timed ${n.timed} · reports were late by [${list(n.lateMs)}]${n.failed ? ` · failed ${n.failed}` : ''}` : 'Nudge off',
+    n ? `Nudge songs ${n.sent} · answered ${n.answered} · timed ${n.timed} · reports were late by [${list(n.lateMs)}]${n.failed ? ` · failed ${n.failed} (${n.lastError})` : ''}` : 'Nudge off',
     // Shown only when the car's browser isn't recognised, so the detection can be fixed.
     isTeslaBrowser() ? null : `UA ${navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 110)} · touch ${navigator.maxTouchPoints ?? '?'} · ${screen.width}x${screen.height}`,
   ];
   if (n?.songs.length) {
     lines.push('Songs: change · added at start · answer: Spotify moved, report was late by');
-    for (const e of n.songs.slice(0, 4)) {
+    for (const e of n.songs.slice(0, 3)) {
       const answer = e.answered ? `${sec(e.shiftMs, true)}, ${e.lateMs == null ? 'not timed' : sec(e.lateMs)}` : e.error ? 'failed' : !e.sent ? 'not sent' : e.answered === false ? 'no answer' : 'waiting';
       lines.push(`${e.track.slice(0, 16).padEnd(16)} ${sec(e.changeMs)} · ${sec(e.addedMs, true)} · ${answer}${e.tries > 1 ? ` (${e.tries} sent)` : ''}`);
     }
   }
+  const recent = events.lines(6);
+  if (recent.length) lines.push('Events (newest first):', ...recent);
   box.textContent = lines.filter((l) => l !== null).join('\n');
 }
 

@@ -61,6 +61,7 @@ LRCLIB ──(get → search → free-text search)──▶ lyrics ────�
 | `public/js/spotify.js` | `currently-playing`, play/pause/next/previous/seek; 401 → refresh + retry, 429 → back off |
 | `public/js/nudge.js` | Asks the player to report after each song change and times the answer, to learn how late its report was |
 | `public/js/empty.js` | Keeps the song on screen through brief "nothing playing" replies from Spotify |
+| `public/js/events.js` | A short saved log of notable events (song changes, empty replies, failures), shown in Debug info |
 | `public/js/clock.js` | Interpolates playback position between polls |
 | `public/js/sync.js` | Follows what a short buffer of Spotify's late, noisy position reports agrees on |
 | `public/js/lyrics.js` | LRCLIB lookup with fallbacks, picks Lyricsfile → LRC → plain, caches in localStorage |

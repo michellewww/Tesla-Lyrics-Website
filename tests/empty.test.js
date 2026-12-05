@@ -75,3 +75,24 @@ test('suspended requests are not sent, and the suspension survives a reload', as
   await run();
   assert.equal(sent.length, 2);
 });
+
+// ---------- the saved event log ----------
+import { createEventLog } from '../public/js/events.js';
+
+test('events are kept with their time, repeats are counted, and they survive a reload', () => {
+  let t = new Date(2026, 11, 4, 21, 14, 5).getTime();
+  const storage = memoryStorage();
+  const log = createEventLog({ storage, now: () => t, keep: 3 });
+  log.add('song: Maps');
+  t += 2000;
+  log.add('poll failed: 503');
+  t += 1000;
+  log.add('poll failed: 503');
+  assert.deepEqual(log.lines(), ['21:14:08 poll failed: 503 (x2)', '21:14:05 song: Maps']);
+  t += 5000;
+  log.add('song: Grenade');
+  log.add('no song');
+  const again = createEventLog({ storage, now: () => t, keep: 3 }); // the page reloaded
+  assert.deepEqual(again.lines(2), ['21:14:13 no song', '21:14:13 song: Grenade']);
+  assert.equal(again.lines().length, 3); // only the latest three are kept
+});

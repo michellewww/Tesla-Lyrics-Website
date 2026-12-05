@@ -178,7 +178,12 @@ export class PlaybackSync {
     if (this.pendingSeek || !this.sp.playing) return;
     const before = this.clock.position(sampledAt);
     this.buffer = [originOf(progressMs, sampledAt, true)];
-    let late = Math.min(MAX_HOLD_MS, Math.max(0, latencyMs));
+    // Spotify's position is never ahead of the song, so the song is at least where
+    // Spotify had it before this answer. If the answer puts Spotify further back than
+    // its timed lateness explains, the timing is off (an answer to an earlier request,
+    // say): the report was at least that late.
+    const floor = this.#spotifyAt(sampledAt) - progressMs;
+    let late = Math.min(MAX_HOLD_MS, Math.max(0, latencyMs, floor));
     // The song's position is already known and this answer agrees with it to within what
     // timing an answer can tell: leave the lyrics where they are rather than nudging them
     // a fraction of a second every time the player is asked.

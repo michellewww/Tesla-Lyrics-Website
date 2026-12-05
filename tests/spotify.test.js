@@ -210,3 +210,22 @@ test('after a 429 polls wait out Retry-After without hitting Spotify, but comman
   t += 30_000;
   assert.equal((await sp.nowPlaying()).track.id, 't1');
 });
+
+test('when currently-playing is empty, the playback-state endpoint is asked before believing it', async () => {
+  const seen = [];
+  const fetchFn = fakeFetch((url) => {
+    seen.push(new URL(url).pathname);
+    return url.includes('currently-playing') ? jsonResponse(204) : jsonResponse(200, TRACK_RESPONSE);
+  });
+  const sp = createSpotify({ auth: fakeAuth(), fetchFn });
+  const pb = await sp.nowPlaying();
+  assert.deepEqual(seen, ['/v1/me/player/currently-playing', '/v1/me/player']);
+  assert.equal(pb.track.id, 't1');
+  assert.equal(pb.via, 'player');
+  // Both empty: nothing really is playing.
+  const none = createSpotify({ auth: fakeAuth(), fetchFn: fakeFetch(() => jsonResponse(204)) });
+  assert.equal((await none.nowPlaying()).track, null);
+  // The second request failing doesn't fail the poll.
+  const flaky = createSpotify({ auth: fakeAuth(), fetchFn: fakeFetch((url) => (url.includes('currently-playing') ? jsonResponse(204) : jsonResponse(503, {}))) });
+  assert.equal((await flaky.nowPlaying()).track, null);
+});
