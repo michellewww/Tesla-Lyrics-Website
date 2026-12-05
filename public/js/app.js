@@ -7,6 +7,7 @@ import { createNeteaseLyrics } from './netease.js';
 import { createNudger } from './nudge.js';
 import { createEmptyGuard } from './empty.js';
 import { createEventLog } from './events.js';
+import { buildReport, reportId, sendReport } from './report.js';
 import { PlaybackSync } from './sync.js';
 import { findActiveIndex, withIntro } from './lrc.js';
 import { guessLang, lineSegments, segmentProgress } from './karaoke.js';
@@ -1024,6 +1025,11 @@ function bindUi() {
     els.menu.showModal();
   });
   $('check-connection')?.addEventListener('click', checkConnection);
+  const reportBtn = $('btn-report');
+  if (reportBtn) {
+    reportBtn.hidden = !CONFIG.reportTopic || DEMO;
+    reportBtn.addEventListener('click', reportProblem);
+  }
   $('measure-delay')?.addEventListener('click', syncNow);
   // Debug readout: refreshed every second while it is open.
   let debugTimer = null;
@@ -1188,7 +1194,32 @@ let measuring = false;
 /** The numbers behind the lyric timing, as plain text to read out (English only). */
 function renderDebug() {
   const box = $('debug-report');
-  if (!box) return;
+  if (box) box.textContent = debugLines().join('\n');
+}
+
+/**
+ * Report a problem: send the debug numbers, the saved events and the last songs to where
+ * they are filed as an issue (see report.js). One tap, no typing.
+ */
+let reporting = false;
+async function reportProblem() {
+  if (reporting) return;
+  reporting = true;
+  const id = reportId();
+  toast(t('toast.reportSending'));
+  try {
+    await sendReport({ topic: CONFIG.reportTopic, id, text: buildReport(debugLines({ songs: 8, eventCount: 14 }), { id }) });
+    events.add(`report ${id} sent`);
+    toast(t('toast.reportSent', { id }), 5000);
+  } catch (e) {
+    toast(t('toast.reportFailed', { msg: e?.name === 'AbortError' ? 'timed out' : e?.message || String(e) }), 6000);
+  } finally {
+    reporting = false;
+  }
+}
+
+/** The debug readout as lines. `songs` / `eventCount`: how many of each to list. */
+function debugLines({ songs = 3, eventCount = 6 } = {}) {
   const sec = (ms, sign = false) => {
     if (ms == null) return '–';
     const v = (ms / 1000).toFixed(1).replace(/^-0\.0$/, '0.0');
@@ -1218,14 +1249,14 @@ function renderDebug() {
   ];
   if (n?.songs.length) {
     lines.push('Songs: change · added at start · answer: Spotify moved, report was late by');
-    for (const e of n.songs.slice(0, 3)) {
+    for (const e of n.songs.slice(0, songs)) {
       const answer = e.answered ? `${sec(e.shiftMs, true)}, ${e.lateMs == null ? 'not timed' : sec(e.lateMs)}` : e.error ? 'failed' : !e.sent ? 'not sent' : e.answered === false ? 'no answer' : 'waiting';
       lines.push(`${e.track.slice(0, 16).padEnd(16)} ${sec(e.changeMs)} · ${sec(e.addedMs, true)} · ${answer}${e.tries > 1 ? ` (${e.tries} sent)` : ''}`);
     }
   }
-  const recent = events.lines(6);
+  const recent = events.lines(eventCount);
   if (recent.length) lines.push('Events (newest first):', ...recent);
-  box.textContent = lines.filter((l) => l !== null).join('\n');
+  return lines.filter((l) => l !== null);
 }
 
 async function checkConnection() {

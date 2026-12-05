@@ -34,6 +34,7 @@
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.7 14.9A8.8 8.8 0 0 1 9.1 3.3a.6.6 0 0 0-.8-.7A9.8 9.8 0 1 0 21.4 15.7a.6.6 0 0 0-.7-.8z"/></symbol>
     <symbol id="i-gap-less" viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="2.2" rx="1.1"/><rect x="4" y="10.9" width="16" height="2.2" rx="1.1"/><rect x="4" y="14.8" width="16" height="2.2" rx="1.1"/></symbol>
     <symbol id="i-gap-more" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="2.2" rx="1.1"/><rect x="4" y="10.9" width="16" height="2.2" rx="1.1"/><rect x="4" y="18.8" width="16" height="2.2" rx="1.1"/></symbol>
+    <symbol id="i-flag" viewBox="0 0 24 24"><path d="M6 3a1 1 0 0 1 1 1v.6c1.6-.7 3.4-.9 5.2-.2 1.9.7 3.4.6 5.3-.1A1 1 0 0 1 19 5.2v8.6a1 1 0 0 1-.6.9c-2.3 1-4.5 1-6.6.2-1.6-.6-3.1-.5-4.8.3V20a1 1 0 1 1-2 0V4a1 1 0 0 1 1-1z"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16zm.5-13H11v6l5.2 3.2.8-1.3-4.5-2.7V7z"/></symbol>
   </svg>
 
@@ -116,6 +117,7 @@
           <button id="sync-reset" class="pill sync-label" type="button"><span id="sync-label"></span></button>
           <button id="sync-earlier" class="pill" type="button" data-i18n-title="sync.earlierTitle">+</button>
         </div>
+        <button id="btn-report" class="pill icon" type="button" data-i18n-aria="aria.report" hidden><svg><use href="#i-flag"/></svg></button>
         <button id="btn-menu" class="pill icon" type="button" data-i18n-aria="aria.settings"><svg><use href="#i-gear"/></svg></button>
       </div>
       <p id="conn" class="conn" data-i18n="conn.reconnecting" hidden></p>

@@ -1,0 +1,28 @@
+name: File problem reports
+
+# The app's Report button sends reports to a message channel (see public/js/report.js),
+# where they wait for up to 12 hours. This files each one as an issue labelled "report".
+on:
+  schedule:
+    - cron: '23 * * * *' # hourly
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: reports
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: node scripts/collect-reports.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

@@ -62,6 +62,8 @@ LRCLIB ──(get → search → free-text search)──▶ lyrics ────�
 | `public/js/nudge.js` | Asks the player to report after each song change and times the answer, to learn how late its report was |
 | `public/js/empty.js` | Keeps the song on screen through brief "nothing playing" replies from Spotify |
 | `public/js/events.js` | A short saved log of notable events (song changes, empty replies, failures), shown in Debug info |
+| `public/js/report.js` | The Report button: sends the debug readout to an ntfy.sh topic |
+| `scripts/collect-reports.mjs` | Hourly job (`.github/workflows/reports.yml`) that files those reports as issues labelled `report` |
 | `public/js/clock.js` | Interpolates playback position between polls |
 | `public/js/sync.js` | Follows what a short buffer of Spotify's late, noisy position reports agrees on |
 | `public/js/lyrics.js` | LRCLIB lookup with fallbacks, picks Lyricsfile → LRC → plain, caches in localStorage |
@@ -170,6 +172,10 @@ Spotify is stored "on the website".
   Music. Nothing identifies you. Set `neteaseApi` to `''` in `config.js` to turn this off.
 - **With the QQ Music relay set,** the title and artist of each song are also sent to your
   relay on Cloudflare and from there to QQ Music. Nothing identifies you, and the relay stores nothing.
+- **The Report button sends a report to a public place.** Tapping the flag sends what the Debug section shows
+  (song titles, timing numbers, recent events, browser type — nothing about the Spotify account) to a topic on
+  [ntfy.sh](https://ntfy.sh), and an hourly job files it as a public issue in this repository. Nothing is sent
+  unless you tap it. Set `reportTopic` to `''` in `config.js` to remove the button.
 - **Anyone using that device is logged in as you.** The login is remembered in that browser (for example the car).
   Use ⚙️ → **Log out of Spotify** to remove it.
 

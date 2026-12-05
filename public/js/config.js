@@ -43,6 +43,11 @@ export const CONFIG = {
   // false: always LRCLIB first.
   chineseSourcesFirst: true,
 
+  // Where the Report button sends problem reports: a topic on ntfy.sh (see report.js).
+  // An hourly job files them as issues in this repository. The name is public, so pick a
+  // long random one; empty hides the Report button.
+  reportTopic: 'tesla-lyrics-bcb2f349637e008b4d33',
+
   lrclibBase: 'https://lrclib.net',
   // LRCLIB asks clients to identify themselves. Browsers can't set User-Agent, so
   // this goes in the Lrclib-Client header. Feel free to add your site's URL.
