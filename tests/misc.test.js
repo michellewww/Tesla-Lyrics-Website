@@ -93,3 +93,14 @@ test('settings are validated and persisted', () => {
   assert.equal(sanitize({ lineGap: 'wide' }).lineGap, DEFAULTS.lineGap);
   assert.deepEqual(loadSettings(memoryStorage({ 'settings:v1': '{not json' })), { ...DEFAULTS });
 });
+
+// boot() starts the first poll at once. Called from the middle of app.js it ran before
+// later `const`s existed, and the whole app failed to load (caught before release).
+test('app.js starts the app as its last statement', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../public/js/app.js', import.meta.url), 'utf8');
+  const calls = [...source.matchAll(/^boot\(\)/gm)];
+  assert.equal(calls.length, 1);
+  const after = source.slice(calls[0].index);
+  assert.match(after, /^boot\(\)\s*\.catch\([\s\S]*?\}\)\s*\.finally\([^\n]*\);\s*$/);
+});

@@ -223,7 +223,7 @@ test('Spotify calls: playback modes are read and the repeat mode is set', async 
   );
   const sp = createSpotify({ auth: { getAccessToken: async () => 'AT', refresh: async () => 'AT' }, fetchFn, now: () => 50 });
   const modes = await sp.playbackModes();
-  assert.deepEqual(modes, { trackId: 't1', isPlaying: true, repeat: 'track', stateAt: 999, progressMs: 4321, sampledAt: 50 });
+  assert.deepEqual(modes, { trackId: 't1', isPlaying: true, repeat: 'track', controllable: true, stateAt: 999, progressMs: 4321, sampledAt: 50 });
   await sp.setRepeat('track');
   assert.ok(fetchFn.calls[1].url.endsWith('/me/player/repeat?state=track'));
   assert.equal(fetchFn.calls[1].init.method, 'PUT');

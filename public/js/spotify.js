@@ -146,13 +146,14 @@ export function createSpotify({ auth, fetchFn = (...a) => globalThis.fetch(...a)
   }
 
   return {
-    async nowPlaying() {
+    /** `secondOpinion: false` skips the extra request made when the first reply has no song. */
+    async nowPlaying({ secondOpinion = true } = {}) {
       let timing = {};
       let data = await api('GET', '/me/player/currently-playing', { query: { additional_types: 'episode' }, timing });
       // This endpoint sometimes answers with nothing while music is playing. Before taking
       // "nothing is playing" at its word, ask the fuller playback-state endpoint as well.
       let via = null;
-      if (!data?.item) {
+      if (!data?.item && secondOpinion) {
         const second = {};
         const state = await api('GET', '/me/player', { query: { additional_types: 'episode' }, timing: second }).catch(() => null);
         if (state?.item) {
@@ -185,6 +186,8 @@ export function createSpotify({ auth, fetchFn = (...a) => globalThis.fetch(...a)
         trackId: data.item?.id ?? null,
         isPlaying: Boolean(data.is_playing),
         repeat: data.repeat_state || 'off',
+        // Can Spotify send this device commands at all?
+        controllable: !data.device?.is_restricted,
         stateAt: data.timestamp ?? null,
         progressMs: data.progress_ms ?? 0,
         sampledAt: (sent + now()) / 2,

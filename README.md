@@ -60,7 +60,7 @@ LRCLIB ──(get → search → free-text search)──▶ lyrics ────�
 | `public/js/auth.js` | Authorization Code + PKCE login, token refresh (single-flight), logout |
 | `public/js/spotify.js` | `currently-playing`, play/pause/next/previous/seek; 401 → refresh + retry, 429 → back off |
 | `public/js/nudge.js` | Asks the player to report after each song change and times the answer, to learn how late its report was |
-| `public/js/empty.js` | Keeps the song on screen through brief "nothing playing" replies from Spotify |
+| `public/js/empty.js` | Keeps the song and its lyrics running when Spotify wrongly says nothing is playing |
 | `public/js/events.js` | A short saved log of notable events (song changes, empty replies, failures), shown in Debug info |
 | `public/js/report.js` | The Report button: sends the debug readout to an ntfy.sh topic |
 | `scripts/collect-reports.mjs` | Hourly job (`.github/workflows/reports.yml`) that files those reports as issues labelled `report` |

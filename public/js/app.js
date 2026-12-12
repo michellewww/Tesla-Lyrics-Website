@@ -85,6 +85,13 @@ function readTimes(key) {
     return [];
   }
 }
+// These are used by the first poll, which boot() starts while this module is still being
+// evaluated, so they must be declared up here, above the call to boot().
+const emptyGuard = createEmptyGuard();
+// Notable happenings, saved so they can be read back later in the Debug section.
+const events = createEventLog({ storage: DEMO ? null : storage });
+const NUDGE_OFF_MS = 12 * 60 * 60_000; // how long requests to the player stay off after one seemed to do harm
+
 // Counters for the Debug section in settings.
 const stats = { polls: 0, failed: 0, limited: 0, lastWaitSec: 0, lastError: null, lastPb: null, lastControl: null, lastMeasure: null, empties: 0, blamed: 0 };
 const state = {
@@ -130,13 +137,8 @@ let wideWindow = null;
 let toastTimer = 0;
 
 // ---------- boot ----------
-
-boot()
-  .catch((e) => {
-    console.error(e);
-    showLogin(t('err.generic', { msg: e.message }));
-  })
-  .finally(() => root.classList.remove('booting'));
+// boot() is called at the very end of this file, once everything above it is set up: it
+// starts the first poll straight away, which touches variables declared all over the file.
 
 async function boot() {
   theme = initTheme({ onChange: updateThemeChrome, storage });
@@ -194,7 +196,13 @@ async function boot() {
   }
 
   state.player = createSpotify({ auth: state.auth });
-  state.nudger = createNudger({ player: state.player, storage, onSent: () => clock.noteNudge(), onAnswer: (pb, lateMs) => clock.applyAnswer(pb, lateMs) });
+  state.nudger = createNudger({
+    player: state.player,
+    storage,
+    onSent: () => clock.noteNudge(),
+    onAnswer: (pb, lateMs) => clock.applyAnswer(pb, lateMs),
+    onUnreachable: (why) => events.add(`can't reach the player (${why}): requests off 30 min`),
+  });
   // Other lyric sources, in order: QQ Music (your own relay, if set), then NetEase.
   const others = [
     CONFIG.lyricsRelay && createQQLyrics({ relay: CONFIG.lyricsRelay }),
@@ -349,7 +357,8 @@ async function poll() {
   const seq = ++state.pollSeq;
   let delay;
   try {
-    const pb = await state.player.nowPlaying();
+    // While a song is being kept through empty replies, one request per poll is enough.
+    const pb = await state.player.nowPlaying({ secondOpinion: !emptyGuard.holding() });
     if (seq !== state.pollSeq) return; // superseded by a newer poll
     stats.polls++;
     stats.lastPb = pb;
@@ -400,19 +409,16 @@ function setConnection(ok) {
   els.conn.hidden = ok || state.failures < 2;
 }
 
-const emptyGuard = createEmptyGuard();
-// Notable happenings, saved so they can be read back later in the Debug section.
-const events = createEventLog({ storage: DEMO ? null : storage });
-const NUDGE_OFF_MS = 12 * 60 * 60_000; // how long requests to the player stay off after one seemed to do harm
 
 function applyPlayback(pb) {
-  // Spotify says nothing is playing, but a song is on screen: don't believe it at once
-  // (see empty.js). The song stays and the lyrics keep running on our own clock.
-  if (!pb.track && state.track) {
+  // Spotify says nothing is playing, but a song is on screen: don't believe it while the
+  // song could still be running (see empty.js). The song stays and the lyrics keep going
+  // on our own clock. (An advert is a real change, not an empty reply.)
+  if (!pb.track && state.track && pb.type !== 'ad') {
     const verdict = emptyGuard.empty({ remainingMs: clock.remaining(), sinceCommandMs: state.nudger?.sinceSent() ?? Infinity });
     if (verdict.first) {
       stats.empties++;
-      events.add(`Spotify: nothing playing (${pb.active ? 'no item' : 'empty'}) - kept song`);
+      events.add(`Spotify: nothing playing (${pb.active ? 'no item' : 'empty'}) - keeping song ${Math.round(Math.min(clock.remaining(), 720_000) / 1000) || 8} s`);
       // It began right after we asked the player to report: stop asking for a while.
       if (verdict.blamed) {
         stats.blamed++;
@@ -421,7 +427,7 @@ function applyPlayback(pb) {
       }
     }
     if (verdict.hold) return;
-    events.add('still nothing: cleared the song');
+    events.add('song over or still nothing: cleared');
   } else {
     if (emptyGuard.holding()) events.add('song is back');
     emptyGuard.ok();
@@ -1311,3 +1317,12 @@ function formatTime(ms) {
   const s = Math.max(0, Math.floor(ms / 1000));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
+
+// ---------- start ----------
+// Keep this the last statement of the file (see the note at "boot" above).
+boot()
+  .catch((e) => {
+    console.error(e);
+    showLogin(t('err.generic', { msg: e.message }));
+  })
+  .finally(() => root.classList.remove('booting'));

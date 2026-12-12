@@ -25,6 +25,9 @@ const COMMAND_MS = 250; // roughly how long the command takes to reach the playe
 const MAX_GAP_MS = 1500; // the answer must be pinned down between two replies this close together
 const MAX_LATENCY_MS = 9000;
 const KEY_OFF = 'sync:nudge_off'; // until when requests are suspended (see suspend)
+// Spotify can't reach the player (it answers "not found"): asking again is pointless, and
+// was seen to make Spotify drop the playback state altogether. Stop for this long.
+const UNREACHABLE_OFF_MS = 30 * 60_000;
 
 export function createNudger({
   player,
@@ -41,6 +44,8 @@ export function createNudger({
   onSent = () => {}, // a request went out
   // An answer was timed: (reply, latencyMs). The song is latencyMs ahead of the reply.
   onAnswer = () => {},
+  // Spotify couldn't reach the player; requests are now off for a while: (why).
+  onUnreachable = () => {},
 } = {}) {
   let log = [];
   try {
@@ -93,10 +98,15 @@ export function createNudger({
     try {
       const modes = await player.playbackModes();
       if (!modes?.isPlaying || modes.trackId !== track.id) return;
+      // A device Spotify can't send commands to: don't try.
+      if (modes.controllable === false) {
+        note(entry, { tries, error: 'player not controllable' });
+        return unreachable('the player is not controllable');
+      }
       const sent = now();
+      lastSentAt = sent; // counted from the attempt: a refused request has effects too
       await player.setRepeat(modes.repeat);
       const done = now();
-      lastSentAt = done;
       onSent();
       note(entry, { sent: true, tries, error: undefined });
       watching = {
@@ -110,9 +120,27 @@ export function createNudger({
       };
     } catch (e) {
       note(entry, { tries, error: String(e?.message || e).slice(0, 80) });
+      // Spotify refused because it can't find or control the player: stop asking.
+      if (e?.status === 404 || e?.status === 403) return unreachable(`Spotify answered ${e.status}`);
       // A dropped connection is common in a car: try again shortly.
       if (tries < MAX_SENDS) timer = schedule(() => nudge(track, entry), RETRY_AFTER_ERROR_MS);
     }
+  }
+
+  function suspend(ms) {
+    offUntil = Math.max(offUntil, wallClock() + ms);
+    cancel(timer);
+    watching = null;
+    try {
+      storage?.setItem(KEY_OFF, String(offUntil));
+    } catch {
+      /* not remembered across reloads, then */
+    }
+  }
+
+  function unreachable(why) {
+    suspend(UNREACHABLE_OFF_MS);
+    onUnreachable(why);
   }
 
   return {
@@ -136,23 +164,14 @@ export function createNudger({
       timer = schedule(() => nudge(track, entry), delayMs);
     },
 
-    /** How long ago the last request went out, ms (Infinity if none). */
+    /** How long ago the last request was attempted, ms (Infinity if none). */
     sinceSent: () => (lastSentAt === null ? Infinity : now() - lastSentAt),
 
     /**
      * Stop sending requests for `ms`: playback vanished from Spotify's replies right
      * after one, so they may be doing harm. Remembered across reloads.
      */
-    suspend(ms) {
-      offUntil = wallClock() + ms;
-      cancel(timer);
-      watching = null;
-      try {
-        storage?.setItem(KEY_OFF, String(offUntil));
-      } catch {
-        /* not remembered across reloads, then */
-      }
-    },
+    suspend,
 
     /** Minutes left of a suspension (0 if none). */
     suspendedFor: () => Math.max(0, Math.ceil((offUntil - wallClock()) / 60_000)),

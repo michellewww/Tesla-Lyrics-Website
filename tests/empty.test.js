@@ -4,40 +4,40 @@ import { createEmptyGuard } from '../public/js/empty.js';
 import { createNudger } from '../public/js/nudge.js';
 import { memoryStorage } from './helpers.js';
 
-test('a brief run of empty replies does not clear the song', () => {
+test('while a song is playing, empty replies do not clear it until the song would have ended', () => {
   let t = 0;
   const g = createEmptyGuard({ now: () => t });
   assert.deepEqual(g.empty({ remainingMs: 120_000 }), { hold: true, first: true, blamed: false });
-  t = 3000;
-  assert.deepEqual(g.empty({ remainingMs: 117_000 }), { hold: true, first: false, blamed: false });
+  t = 60_000;
+  assert.deepEqual(g.empty({ remainingMs: 60_000 }), { hold: true, first: false, blamed: false });
   assert.equal(g.holding(), true);
-  g.ok(); // a proper reply again
-  assert.equal(g.holding(), false);
-});
-
-test('empty replies that go on are believed after eight seconds', () => {
-  let t = 0;
-  const g = createEmptyGuard({ now: () => t });
-  g.empty({ remainingMs: 120_000 });
-  t = 7900;
-  assert.equal(g.empty({}).hold, true);
-  t = 8100;
+  t = 121_000; // the song has ended by now
   assert.equal(g.empty({}).hold, false);
-  // Each run is judged afresh.
+  // A proper reply ends the run; the next one is judged afresh.
   g.ok();
-  t = 20_000;
-  assert.equal(g.empty({}).first, true);
+  assert.equal(g.holding(), false);
+  assert.equal(g.empty({ remainingMs: 30_000 }).first, true);
 });
 
-test('emptiness that begins right after a command of ours keeps the song until it would have ended', () => {
+test('a paused song, or one about to end, still gets a few seconds of grace', () => {
+  let t = 0;
+  const paused = createEmptyGuard({ now: () => t });
+  paused.empty({ remainingMs: Infinity });
+  t = 7900;
+  assert.equal(paused.empty({}).hold, true);
+  t = 8100;
+  assert.equal(paused.empty({}).hold, false);
+  t = 0;
+  const ending = createEmptyGuard({ now: () => t });
+  ending.empty({ remainingMs: 1000 });
+  t = 5000;
+  assert.equal(ending.empty({}).hold, true);
+});
+
+test('emptiness that begins right after a command of ours is flagged, so the commands can be stopped', () => {
   let t = 0;
   const g = createEmptyGuard({ now: () => t });
   assert.deepEqual(g.empty({ remainingMs: 150_000, sinceCommandMs: 2500 }), { hold: true, first: true, blamed: true });
-  t = 149_000;
-  assert.equal(g.empty({}).hold, true);
-  t = 151_000;
-  assert.equal(g.empty({}).hold, false);
-  // A command long before is not to blame.
   const h = createEmptyGuard({ now: () => t });
   assert.equal(h.empty({ remainingMs: 150_000, sinceCommandMs: 60_000 }).blamed, false);
 });
@@ -95,4 +95,62 @@ test('events are kept with their time, repeats are counted, and they survive a r
   const again = createEventLog({ storage, now: () => t, keep: 3 }); // the page reloaded
   assert.deepEqual(again.lines(2), ['21:14:13 no song', '21:14:13 song: Grenade']);
   assert.equal(again.lines().length, 3); // only the latest three are kept
+});
+
+// What two reports from the car showed: the request to the player is refused with
+// "Not found.", and two seconds later Spotify says nothing is playing.
+test('a request Spotify refuses because it cannot reach the player stops further requests for half an hour', async () => {
+  let wall = 1_000_000;
+  let run = null;
+  let puts = 0;
+  const why = [];
+  const refused = Object.assign(new Error('Not found.'), { status: 404 });
+  const nudger = createNudger({
+    player: {
+      playbackModes: async () => ({ trackId: 't1', isPlaying: true, repeat: 'off', stateAt: 1, progressMs: 0, sampledAt: 0, controllable: true }),
+      setRepeat: async () => {
+        puts++;
+        throw refused;
+      },
+    },
+    storage: memoryStorage(),
+    now: () => 500,
+    wallClock: () => wall,
+    schedule: (fn) => ((run = fn), 1),
+    cancel: () => (run = null),
+    onUnreachable: (w) => why.push(w),
+  });
+  nudger.trackStarted({ id: 't1', name: '3 Nights' });
+  await run();
+  assert.equal(puts, 1);
+  assert.equal(run, null); // no retry lined up
+  assert.deepEqual(why, ['Spotify answered 404']);
+  assert.equal(nudger.suspendedFor(), 30);
+  assert.equal(nudger.sinceSent(), 0); // the attempt counts as a command
+  nudger.trackStarted({ id: 't2', name: 'Next' }); // the next song is left alone
+  assert.equal(run, null);
+  wall += 31 * 60_000;
+  nudger.trackStarted({ id: 't1', name: '3 Nights' });
+  assert.notEqual(run, null);
+});
+
+test('a player Spotify marks as not controllable is not sent a request at all', async () => {
+  let run = null;
+  let puts = 0;
+  const why = [];
+  const nudger = createNudger({
+    player: {
+      playbackModes: async () => ({ trackId: 't1', isPlaying: true, repeat: 'off', stateAt: 1, progressMs: 0, sampledAt: 0, controllable: false }),
+      setRepeat: async () => void puts++,
+    },
+    storage: memoryStorage(),
+    now: () => 0,
+    wallClock: () => 1_000_000,
+    schedule: (fn) => ((run = fn), 1),
+    cancel: () => (run = null),
+    onUnreachable: (w) => why.push(w),
+  });
+  nudger.trackStarted({ id: 't1', name: 'Song' });
+  await run();
+  assert.deepEqual([puts, why.length, nudger.suspendedFor()], [0, 1, 30]);
 });
