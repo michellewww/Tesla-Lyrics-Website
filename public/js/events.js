@@ -28,7 +28,7 @@ export function createEventLog({ storage, now = () => Date.now(), keep = 14 } = 
         last.count = (last.count || 1) + 1;
         last.at = at;
       } else {
-        list.push({ at, text: String(text).slice(0, 70) });
+        list.push({ at, text: String(text).slice(0, 90) });
         if (list.length > keep) list.shift();
       }
       save();

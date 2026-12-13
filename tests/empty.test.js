@@ -99,7 +99,7 @@ test('events are kept with their time, repeats are counted, and they survive a r
 
 // What two reports from the car showed: the request to the player is refused with
 // "Not found.", and two seconds later Spotify says nothing is playing.
-test('a request Spotify refuses because it cannot reach the player stops further requests for half an hour', async () => {
+test('a request Spotify refuses because it cannot reach the player stops further requests for five minutes', async () => {
   let wall = 1_000_000;
   let run = null;
   let puts = 0;
@@ -125,11 +125,11 @@ test('a request Spotify refuses because it cannot reach the player stops further
   assert.equal(puts, 1);
   assert.equal(run, null); // no retry lined up
   assert.deepEqual(why, ['Spotify answered 404']);
-  assert.equal(nudger.suspendedFor(), 30);
+  assert.equal(nudger.suspendedFor(), 5);
   assert.equal(nudger.sinceSent(), 0); // the attempt counts as a command
   nudger.trackStarted({ id: 't2', name: 'Next' }); // the next song is left alone
   assert.equal(run, null);
-  wall += 31 * 60_000;
+  wall += 6 * 60_000;
   nudger.trackStarted({ id: 't1', name: '3 Nights' });
   assert.notEqual(run, null);
 });
@@ -152,5 +152,45 @@ test('a player Spotify marks as not controllable is not sent a request at all', 
   });
   nudger.trackStarted({ id: 't1', name: 'Song' });
   await run();
-  assert.deepEqual([puts, why.length, nudger.suspendedFor()], [0, 1, 30]);
+  assert.deepEqual([puts, why.length, nudger.suspendedFor()], [0, 1, 5]);
+});
+
+test('before a request, Spotify is asked whether the player is active; if not, nothing is sent and it looks again later', async () => {
+  let run = null;
+  let puts = 0;
+  let active = false;
+  const told = [];
+  const refusals = [];
+  const nudger = createNudger({
+    player: {
+      playbackModes: async () => ({ trackId: 't1', isPlaying: true, repeat: 'off', stateAt: 1, progressMs: 0, sampledAt: 0, controllable: true }),
+      playerReachable: async () => (active ? { ok: true, summary: '1 listed: Automobile*' } : { ok: false, summary: '1 listed: Automobile - none active' }),
+      setRepeat: async () => void puts++,
+    },
+    storage: memoryStorage(),
+    now: () => 0,
+    wallClock: () => 1_000_000,
+    schedule: (fn) => ((run = fn), 1),
+    cancel: () => (run = null),
+    onInactive: (s) => told.push(s),
+    onUnreachable: (w) => refusals.push(w),
+  });
+  nudger.trackStarted({ id: 't1', name: 'Song' });
+  let step = run;
+  run = null;
+  await step();
+  assert.deepEqual([puts, told, refusals, nudger.suspendedFor()], [0, ['1 listed: Automobile - none active'], [], 0]);
+  assert.equal(nudger.sinceSent(), Infinity); // nothing was attempted
+  // It looks again later; still inactive: still nothing sent, and not announced twice.
+  step = run;
+  run = null;
+  await step();
+  assert.deepEqual([puts, told.length], [0, 1]);
+  // The player is active again: the request goes out.
+  active = true;
+  step = run;
+  run = null;
+  await step();
+  assert.equal(puts, 1);
+  assert.equal(nudger.summary().songs[0].sent, true);
 });

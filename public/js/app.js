@@ -154,6 +154,7 @@ async function boot() {
       reportLagMs: Number.isFinite(lagSec) && lagSec > 0 ? lagSec * 1000 : 0,
       quiet: new URLSearchParams(location.search).has('quiet'),
       unreachable: new URLSearchParams(location.search).has('unreachable'),
+      listed: new URLSearchParams(location.search).has('listed'),
     });
     state.player = demo.player;
     // ?nudge tries the re-report experiment against the demo's simulated car.
@@ -163,7 +164,8 @@ async function boot() {
         storage: null,
         onSent: () => clock.noteNudge(),
         onAnswer: (pb, lateMs) => clock.applyAnswer(pb, lateMs),
-        onUnreachable: (why) => events.add(`can't reach the player (${why}): requests off 30 min`),
+        onUnreachable: (why) => events.add(`can't reach the player (${why}): requests off 5 min`),
+        onInactive: (summary) => events.add(`player inactive (${summary}): nothing sent`),
       });
     }
     state.lyricsProvider = demo.lyrics;
@@ -208,7 +210,8 @@ async function boot() {
     storage,
     onSent: () => clock.noteNudge(),
     onAnswer: (pb, lateMs) => clock.applyAnswer(pb, lateMs),
-    onUnreachable: (why) => events.add(`can't reach the player (${why}): requests off 30 min`),
+    onUnreachable: (why) => events.add(`can't reach the player (${why}): requests off 5 min`),
+    onInactive: (summary) => events.add(`player inactive (${summary}): nothing sent`),
   });
   // Other lyric sources, in order: QQ Music (your own relay, if set), then NetEase.
   const others = [
@@ -426,6 +429,12 @@ function applyPlayback(pb) {
     if (verdict.first) {
       stats.empties++;
       events.add(`Spotify: nothing playing (${pb.active ? 'no item' : 'empty'}) - keeping song ${Math.round(Math.min(clock.remaining(), 720_000) / 1000) || 8} s`);
+      // What does Spotify say about the devices at this moment? (For the report: it tells
+      // whether the player dropped off Spotify by itself or after a request of ours.)
+      state.player.playerReachable?.().then(
+        (reach) => events.add(`devices: ${reach.summary}`),
+        () => {},
+      );
       // It began right after we asked the player to report: stop asking for a while.
       if (verdict.blamed) {
         stats.blamed++;
@@ -1267,7 +1276,7 @@ function debugLines({ songs = 3, eventCount = 6 } = {}) {
   if (n?.songs.length) {
     lines.push('Songs: change · added at start · answer: Spotify moved, report was late by');
     for (const e of n.songs.slice(0, songs)) {
-      const answer = e.answered ? `${sec(e.shiftMs, true)}, ${e.lateMs == null ? 'not timed' : sec(e.lateMs)}` : e.error ? 'failed' : !e.sent ? 'not sent' : e.answered === false ? 'no answer' : 'waiting';
+      const answer = e.answered ? `${sec(e.shiftMs, true)}, ${e.lateMs == null ? 'not timed' : sec(e.lateMs)}` : e.error ? 'failed' : e.inactive ? 'player inactive' : !e.sent ? 'not sent' : e.answered === false ? 'no answer' : 'waiting';
       lines.push(`${e.track.slice(0, 16).padEnd(16)} ${sec(e.changeMs)} · ${sec(e.addedMs, true)} · ${answer}${e.tries > 1 ? ` (${e.tries} sent)` : ''}`);
     }
   }

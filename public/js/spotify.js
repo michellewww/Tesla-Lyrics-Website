@@ -193,6 +193,23 @@ export function createSpotify({ auth, fetchFn = (...a) => globalThis.fetch(...a)
         sampledAt: (sent + now()) / 2,
       };
     },
+    /**
+     * Can Spotify reach a player right now? A device can be playing — and telling Spotify
+     * so — while Spotify no longer counts it as active; commands to it are then refused
+     * with 404, and Spotify may drop what it knew about the playback. So this is asked
+     * before sending the player anything it didn't ask for.
+     * Returns { ok, summary }; the summary names device types only, never device names.
+     */
+    async playerReachable() {
+      const data = await api('GET', '/me/player/devices');
+      const list = data?.devices || [];
+      const active = list.find((d) => d.is_active);
+      const types = list.map((d) => `${d.type || 'device'}${d.is_active ? '*' : ''}${d.is_restricted ? ' (restricted)' : ''}`).join(', ') || 'none';
+      return {
+        ok: Boolean(active) && !active.is_restricted,
+        summary: `${list.length} listed: ${types}${active ? '' : ' - none active'}`,
+      };
+    },
     /** Set the repeat mode: 'off', 'context' or 'track'. */
     setRepeat: (mode) => api('PUT', '/me/player/repeat', { query: { state: mode } }),
     /**

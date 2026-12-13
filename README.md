@@ -222,8 +222,9 @@ The app is built for the car's Chromium-based browser:
   - replies that took seconds to arrive (slow network, busy page) are left out of the buffer;
   - a tapped line is held until Spotify confirms it.
 
-  A new song still appears only once Spotify reports it. To try it without a car, open `?demo&lag=5`. `?demo&unreachable&nudge` reproduces a car Spotify hears from but can't
-  send commands to (the song must stay on screen when Spotify then says nothing is playing).
+  A new song still appears only once Spotify reports it. To try it without a car, open `?demo&lag=5`. `?demo&unreachable&nudge` simulates a car Spotify hears from but can't
+  send commands to (the app must notice and send nothing); add `&listed` for the case where Spotify still lists
+  the car as active and refuses the request (the song must stay on screen when Spotify then says nothing is playing).
 - **Dark mode:** Tesla's browser answers the dark-mode query but doesn't follow the car's day/night display, so it
   is detected by its user agent (`Tesla/…`) and Auto switches at sunrise and sunset instead.
 - **Restrictions you can't control:** Parental Controls can disable the browser, and whether it can be used while

@@ -149,7 +149,7 @@ function meta(t) {
   return { ...rest, imageSmall: t.image, imageMedium: t.image };
 }
 
-export function createDemo({ now = () => performance.now(), latencyMs = 40, reportLagMs = 0, quiet = false, unreachable = false } = {}) {
+export function createDemo({ now = () => performance.now(), latencyMs = 40, reportLagMs = 0, quiet = false, unreachable = false, listed = false } = {}) {
   // ?demo&unreachable&nudge reproduces what two reports from a real car showed: Spotify
   // hears from the player when a song starts, but cannot send it anything. A command is
   // refused with 404 "Not found.", and Spotify then says nothing is playing until the
@@ -235,6 +235,13 @@ export function createDemo({ now = () => performance.now(), latencyMs = 40, repo
     // The "car" reports again, and that report takes its own time to reach Spotify, which
     // then counts the position from when it heard: sometimes later than the report before
     // (Spotify's position falls further back), sometimes sooner (it catches up).
+    // ?demo&unreachable&nudge&listed: as above, but Spotify's device list still shows the
+    // player as active, so the app's check passes and its request is refused (the fallback).
+    // Without &listed the list shows no active player, and the app sends nothing.
+    async playerReachable() {
+      if (unreachable && !listed) return { ok: false, summary: '1 listed: Automobile - none active' };
+      return { ok: true, summary: '1 listed: Automobile*' };
+    },
     async setRepeat() {
       if (unreachable) {
         lost = true;

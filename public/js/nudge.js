@@ -25,9 +25,10 @@ const COMMAND_MS = 250; // roughly how long the command takes to reach the playe
 const MAX_GAP_MS = 1500; // the answer must be pinned down between two replies this close together
 const MAX_LATENCY_MS = 9000;
 const KEY_OFF = 'sync:nudge_off'; // until when requests are suspended (see suspend)
-// Spotify can't reach the player (it answers "not found"): asking again is pointless, and
-// was seen to make Spotify drop the playback state altogether. Stop for this long.
-const UNREACHABLE_OFF_MS = 30 * 60_000;
+// Spotify refused a request because it can't reach the player (it answers "not found").
+// That was seen to make Spotify drop the playback state altogether, so stop for a while.
+// It should be rare: whether the player is reachable is checked before each request.
+const UNREACHABLE_OFF_MS = 5 * 60_000;
 
 export function createNudger({
   player,
@@ -46,6 +47,8 @@ export function createNudger({
   onAnswer = () => {},
   // Spotify couldn't reach the player; requests are now off for a while: (why).
   onUnreachable = () => {},
+  // The player isn't active on Spotify right now, so nothing was sent: (summary).
+  onInactive = () => {},
 } = {}) {
   let log = [];
   try {
@@ -102,6 +105,16 @@ export function createNudger({
       if (modes.controllable === false) {
         note(entry, { tries, error: 'player not controllable' });
         return unreachable('the player is not controllable');
+      }
+      // Ask first whether Spotify can reach the player at all. If not, send nothing (a
+      // refused request does harm) and look again later: this mends itself as soon as
+      // the player is active again.
+      const reach = await player.playerReachable?.();
+      if (reach && !reach.ok) {
+        note(entry, { tries: 0, inactive: (entry.inactive || 0) + 1 });
+        if (entry.inactive === 1) onInactive(reach.summary);
+        timer = schedule(() => nudge(track, entry), repeatMs);
+        return;
       }
       const sent = now();
       lastSentAt = sent; // counted from the attempt: a refused request has effects too

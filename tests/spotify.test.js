@@ -229,3 +229,14 @@ test('when currently-playing is empty, the playback-state endpoint is asked befo
   const flaky = createSpotify({ auth: fakeAuth(), fetchFn: fakeFetch((url) => (url.includes('currently-playing') ? jsonResponse(204) : jsonResponse(503, {}))) });
   assert.equal((await flaky.nowPlaying()).track, null);
 });
+
+test('playerReachable says whether Spotify has an active, controllable player, without naming devices', async () => {
+  const reply = (devices) => createSpotify({ auth: fakeAuth(), fetchFn: fakeFetch(() => jsonResponse(200, { devices })) }).playerReachable();
+  assert.deepEqual(await reply([{ name: "Someone's Tesla", type: 'Automobile', is_active: true, is_restricted: false }, { name: 'Phone', type: 'Smartphone', is_active: false }]), {
+    ok: true,
+    summary: '2 listed: Automobile*, Smartphone',
+  });
+  assert.deepEqual(await reply([{ name: "Someone's Tesla", type: 'Automobile', is_active: false }]), { ok: false, summary: '1 listed: Automobile - none active' });
+  assert.deepEqual(await reply([]), { ok: false, summary: '0 listed: none - none active' });
+  assert.equal((await reply([{ type: 'Speaker', is_active: true, is_restricted: true }])).ok, false);
+});
