@@ -153,11 +153,18 @@ async function boot() {
     const demo = createDemo({
       reportLagMs: Number.isFinite(lagSec) && lagSec > 0 ? lagSec * 1000 : 0,
       quiet: new URLSearchParams(location.search).has('quiet'),
+      unreachable: new URLSearchParams(location.search).has('unreachable'),
     });
     state.player = demo.player;
     // ?nudge tries the re-report experiment against the demo's simulated car.
     if (new URLSearchParams(location.search).has('nudge')) {
-      state.nudger = createNudger({ player: state.player, storage: null, onSent: () => clock.noteNudge(), onAnswer: (pb, lateMs) => clock.applyAnswer(pb, lateMs) });
+      state.nudger = createNudger({
+        player: state.player,
+        storage: null,
+        onSent: () => clock.noteNudge(),
+        onAnswer: (pb, lateMs) => clock.applyAnswer(pb, lateMs),
+        onUnreachable: (why) => events.add(`can't reach the player (${why}): requests off 30 min`),
+      });
     }
     state.lyricsProvider = demo.lyrics;
     document.body.classList.add('is-demo');
@@ -422,8 +429,12 @@ function applyPlayback(pb) {
       // It began right after we asked the player to report: stop asking for a while.
       if (verdict.blamed) {
         stats.blamed++;
-        state.nudger?.suspend(NUDGE_OFF_MS);
-        events.add('...right after a request to the player: requests off');
+        // If Spotify said why (it can't reach the player), requests are already off for
+        // half an hour. With no explanation, stay off much longer.
+        if (!state.nudger?.suspendedFor()) {
+          state.nudger?.suspend(NUDGE_OFF_MS);
+          events.add('...right after a request to the player: requests off 12 h');
+        }
       }
     }
     if (verdict.hold) return;

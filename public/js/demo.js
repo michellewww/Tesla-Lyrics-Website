@@ -149,7 +149,12 @@ function meta(t) {
   return { ...rest, imageSmall: t.image, imageMedium: t.image };
 }
 
-export function createDemo({ now = () => performance.now(), latencyMs = 40, reportLagMs = 0, quiet = false } = {}) {
+export function createDemo({ now = () => performance.now(), latencyMs = 40, reportLagMs = 0, quiet = false, unreachable = false } = {}) {
+  // ?demo&unreachable&nudge reproduces what two reports from a real car showed: Spotify
+  // hears from the player when a song starts, but cannot send it anything. A command is
+  // refused with 404 "Not found.", and Spotify then says nothing is playing until the
+  // player announces its next song.
+  let lost = false;
   let index = 0;
   let baseMs = 0;
   let baseAt = now();
@@ -169,6 +174,7 @@ export function createDemo({ now = () => performance.now(), latencyMs = 40, repo
   let reported = snapshot();
   let version = 0;
   function changed() {
+    lost = false; // the player announces the new state
     const snap = snapshot();
     const v = ++version;
     if (!reportLagMs) reported = snap;
@@ -199,6 +205,7 @@ export function createDemo({ now = () => performance.now(), latencyMs = 40, repo
     async nowPlaying() {
       await sleep(latencyMs);
       advanceIfEnded();
+      if (lost) return { active: false, isPlaying: false, type: null, track: null, progressMs: 0, sampledAt: now() };
       const r = reportLagMs ? reported : snapshot();
       const t = DEMO_TRACKS[r.index];
       const at = Math.min(t.durationMs, r.baseMs + (r.playing ? now() - r.baseAt : 0));
@@ -229,6 +236,10 @@ export function createDemo({ now = () => performance.now(), latencyMs = 40, repo
     // then counts the position from when it heard: sometimes later than the report before
     // (Spotify's position falls further back), sometimes sooner (it catches up).
     async setRepeat() {
+      if (unreachable) {
+        lost = true;
+        throw Object.assign(new Error('Not found.'), { status: 404 });
+      }
       if (!reportLagMs) return;
       const delay = reportLagMs * ANSWER_DELAYS[answers++ % ANSWER_DELAYS.length];
       const snap = snapshot();
