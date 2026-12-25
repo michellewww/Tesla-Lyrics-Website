@@ -30,7 +30,7 @@ export const CONFIG = {
   // Optional backup lyrics from QQ Music, for songs LRCLIB has no timed lyrics for (mostly
   // Chinese ones). QQ Music can't be asked from a web page directly, so this is the address
   // of your own copy of relay/qq-lyrics-worker.js (see README, "QQ Music backup"), e.g.
-  // 'https://qq-lyrics.yourname.workers.dev'. Leave empty to use LRCLIB only.
+  // 'https://qq-lyrics.yourname.workers.dev'. Leave empty to not use QQ Music.
   lyricsRelay: '',
 
   // Timed lyrics from NetEase Cloud Music (网易云音乐), for Chinese songs. NetEase can't be

@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createLyricsProvider, toResult } from '../public/js/lyrics.js';
+import { clearSavedLyrics, createLyricsProvider, pickTrusted, sameTiming, toResult } from '../public/js/lyrics.js';
 import { fakeFetch, jsonResponse, memoryStorage } from './helpers.js';
+
+/** Let everything that is only waiting on answered requests finish. */
+const settled = () => new Promise((r) => setTimeout(r, 15));
 
 const TRACK = { id: 'sp1', name: 'Song - Remastered 2011', artists: ['Band'], album: 'Album', durationMs: 201_400 };
 
@@ -54,7 +57,7 @@ test('falls back to search with a cleaned title when there is no exact match', a
   const p = createLyricsProvider({ fetchFn, storage: memoryStorage() });
   const r = await p.get(TRACK);
   assert.equal(r.status, 'synced');
-  assert.equal(fetchFn.calls.length, 2);
+  assert.deepEqual(fetchFn.calls.slice(0, 2).map((c) => new URL(c.url).pathname), ['/api/get', '/api/search']);
 });
 
 test('keeps a plain-only exact match if no synced version exists anywhere', async () => {
@@ -73,12 +76,15 @@ test('results are cached in memory and storage; misses for a day', async () => {
   const fetchFn = fakeFetch(() => jsonResponse(200, { id: 1, syncedLyrics: '[00:01.00]hi' }));
   const p = createLyricsProvider({ fetchFn, storage });
   await p.get(TRACK);
+  await settled();
+  const asked = fetchFn.calls.length; // the lookup, and one look for a word-by-word copy
+  assert.equal(asked, 2);
   await p.get(TRACK);
-  assert.equal(fetchFn.calls.length, 1);
+  assert.equal(fetchFn.calls.length, asked);
 
   const p2 = createLyricsProvider({ fetchFn, storage }); // new session, same storage
   assert.equal((await p2.get(TRACK)).lines[0].text, 'hi');
-  assert.equal(fetchFn.calls.length, 1);
+  assert.equal(fetchFn.calls.length, asked);
 
   // Misses are remembered for a day, then searched again.
   const t = 1_000_000;
@@ -396,7 +402,8 @@ test('switching away and back shares one lookup, so an older one cannot overwrit
   const [a, b] = await Promise.all([first, second]);
   assert.equal(a.status, 'synced');
   assert.equal(a, b);
-  assert.equal(fetchFn.calls.length, 1);
+  await settled();
+  assert.equal(fetchFn.calls.filter((c) => c.url.includes('/api/get')).length, 1);
 });
 
 // Regression: "Still Moving Under Gunfire" has only plain lyrics on LRCLIB; the artist +
@@ -471,4 +478,163 @@ test('a different artist with the same title and length is never accepted, whate
     const p = createLyricsProvider({ fetchFn: lrclibWith(filedAs(other)), storage: memoryStorage() });
     assert.equal((await p.get(shown('修煉愛情', '林俊傑'), { alternates: enNames })).status, 'none', other);
   }
+});
+
+// ---------- which copy of the lyrics, and when it is shown ----------
+// Made-up lines, timed like real records: some copies have every line a second early.
+const LINES = ['风吹过城市的街道', '灯光慢慢地亮起来', '我们沿着河边走着', '说着明天去哪里', '夜色渐渐变得安静', '远处传来一首歌'];
+const stamp = (ms) => `${String(Math.floor(ms / 60_000)).padStart(2, '0')}:${((ms % 60_000) / 1000).toFixed(2).padStart(5, '0')}`;
+const byLine = (shift = 0, lines = LINES) => lines.map((l, i) => `[${stamp(12_000 + i * 5000 + shift)}]${l}`).join('\n');
+const byWord = (shift = 0, lines = LINES) =>
+  lines.map((l, i) => `[${stamp(12_000 + i * 5000 + shift)}]${[...l].map((c, k) => `<${stamp(12_000 + i * 5000 + shift + k * 300)}>${c}`).join('')}`).join('\n');
+const NIGHT = { id: 'n', name: '夜路', artists: ['陈某某'], album: '夜路', durationMs: 236_000 };
+const copy = (id, syncedLyrics, over = {}) => ({ id, trackName: '夜路', artistName: '陈某某', albumName: '夜路', duration: 236, hasWordSync: syncedLyrics?.includes('<') ?? false, syncedLyrics, ...over });
+const netease = (over = {}) => async () => ({ syncedLyrics: byLine(-200), source: 'netease', ...over });
+/** LRCLIB with these records; nothing is an exact match. */
+const holding = (records) => fakeFetch((url) => (url.includes('/api/get') ? jsonResponse(404, {}) : jsonResponse(200, records)));
+function lookup(records, { track = NIGHT, opts = {}, ...more } = {}) {
+  const better = [];
+  const fetchFn = Array.isArray(records) ? holding(records) : records;
+  const provider = createLyricsProvider({ fetchFn, storage: memoryStorage(), backupFirst: 'cjk', ...more });
+  return { provider, better, fetchFn, first: provider.get(track, { onBetter: (b) => better.push(b), ...opts }) };
+}
+
+test('sameTiming compares where the lines start; pickTrusted passes over a copy the others contradict', () => {
+  const good = copy(1, byLine());
+  const early = copy(2, byWord(-1000));
+  assert.equal(sameTiming(good, copy(3, byLine(300))), true);
+  assert.equal(sameTiming(good, early), false);
+  assert.equal(sameTiming(good, { syncedLyrics: '[00:01.00]something else' }), null);
+  const want = { durationSec: 236, title: '夜路', artist: '陈某某', exact: true };
+  assert.equal(pickTrusted([early, good], want), early); // one against one: can't tell
+  assert.notEqual(pickTrusted([early, good, copy(3, byLine(200)), copy(4, byLine(-100))], want), early);
+  assert.equal(pickTrusted([early, good, copy(3, byLine(200)), copy(4, byWord(100))], want, (r) => r.hasWordSync).id, 4);
+});
+
+test('the trusted lyrics are shown first, and exchanged for a well-timed word-by-word copy', async () => {
+  const { provider, better, first } = lookup([copy(1, byLine()), copy(2, byWord(-1000)), copy(3, byWord(0)), copy(4, byLine(200))], { backup: netease() });
+  const shown = await first;
+  await settled();
+  const last = better[0] || shown;
+  assert.equal(last.wordSynced, true);
+  assert.equal(last.lines[0].time, 12_000); // not the copy that is a second early
+  assert.ok(better.length <= 1);
+  assert.equal((await provider.get(NIGHT)).wordSynced, true); // and that is what is kept
+});
+
+test('a word-by-word copy that runs a second early is never used', async () => {
+  const { better, first } = lookup([copy(2, byWord(-1200))], { backup: netease() });
+  assert.equal((await first).source, 'netease');
+  await settled();
+  assert.deepEqual(better, []);
+});
+
+test('LRCLIB\'s lyrics are shown while the relay is slow, and replaced only if it says otherwise', async () => {
+  for (const [late, changes] of [[byLine(-200), 0], [byLine(0, ['完全不同的另外一首歌词', '每一行都不是一样的字', '所以应该换成这一份的']), 1]]) {
+    let answer;
+    const { better, first } = lookup([copy(1, byLine())], { backup: () => new Promise((r) => (answer = r)), wait: async () => {} });
+    assert.equal((await first).source, 'lrclib');
+    answer({ syncedLyrics: late, source: 'netease' });
+    await settled();
+    assert.equal(better.length, changes);
+    if (changes) assert.equal(better[0].source, 'netease');
+  }
+});
+
+test('a match on the title alone does not replace the words LRCLIB has for the song', async () => {
+  const words = copy(1, null, { plainLyrics: LINES.join('\n') });
+  const { first } = lookup([words], { backup: netease({ unsure: true }), wait: () => new Promise(() => {}) });
+  assert.equal((await first).source, 'netease'); // timed, and the song's trusted source
+  const other = lookup([words], { backup: netease({ unsure: true }), backupFirst: false });
+  assert.equal((await other.first).status, 'plain');
+});
+
+test('translations are carried over to a word-by-word copy', async () => {
+  const both = `${byLine()}\n${byLine(0, LINES.map((_, i) => `translated line ${i}`))}`;
+  const { better, first } = lookup([copy(1, byWord())], { backup: netease({ syncedLyrics: both }) });
+  const shown = await first;
+  await settled();
+  const last = better[0] || shown;
+  assert.equal(last.wordSynced, true);
+  assert.equal(last.lines.find((l) => l.text === LINES[2]).translation, 'translated line 2');
+});
+
+test('an instrumental record does not hide the words', async () => {
+  const band = copy(1, null, { instrumental: true, trackName: '夜路 (Instrumental)' });
+  const sung = copy(2, null, { plainLyrics: LINES.join('\n'), duration: 237 });
+  assert.equal((await lookup([band, sung]).first).status, 'plain');
+  assert.equal((await lookup([band]).first).status, 'instrumental');
+});
+
+test('a film note in the title does not hide the song', async () => {
+  const fetchFn = fakeFetch((url) => {
+    const u = new URL(url);
+    const asked = u.searchParams.get('q') || u.searchParams.get('track_name');
+    return u.pathname === '/api/get' ? jsonResponse(404, {}) : jsonResponse(200, asked.includes('電影') ? [] : [copy(1, byLine())]);
+  });
+  const { first } = lookup(fetchFn, { track: { ...NIGHT, name: '夜路 - 電影《某某》主題曲' } });
+  assert.equal((await first).status, 'synced');
+});
+
+test('one failed request does not end the search', async () => {
+  const fetchFn = fakeFetch((url) => (url.includes('/api/get') ? jsonResponse(503, {}) : jsonResponse(200, [copy(1, byLine())])));
+  assert.equal((await lookup(fetchFn).first).status, 'synced');
+});
+
+test('a miss is only final when everything answered', async () => {
+  const none = async (more) => (await lookup([], more).first).incomplete;
+  assert.equal(await none({ backup: async () => null }), undefined);
+  assert.equal(await none({ backup: async () => { throw new Error('relay down'); } }), true);
+  assert.equal(await none({ opts: { alternates: async () => { throw new Error('offline'); } } }), true);
+  assert.equal(await none({ opts: { alternates: async () => ({ ...NIGHT }) } }), undefined); // no other names
+});
+
+test('nothing more is asked for a song that was skipped, and its result is not kept', async () => {
+  let wanted = true;
+  const fetchFn = fakeFetch(() => ((wanted = false), jsonResponse(404, {})));
+  const { provider, first } = lookup(fetchFn, { opts: { wanted: () => wanted } });
+  await first;
+  assert.equal(fetchFn.calls.length, 1);
+  wanted = true;
+  await provider.get(NIGHT);
+  assert.ok(fetchFn.calls.length > 1);
+});
+
+test('results saved by older versions are removed, and signing out removes all', () => {
+  const storage = memoryStorage({ 'lyrics:v3:x': '1', 'lyrics:index': '[]', 'settings:theme': 'dark' });
+  createLyricsProvider({ fetchFn: holding([]), storage });
+  assert.deepEqual(storage.keys(), ['settings:theme']);
+  storage.setItem('lyrics:v4:y', '1');
+  clearSavedLyrics(storage);
+  assert.deepEqual(storage.keys(), ['settings:theme']);
+});
+
+test('line-timed lyrics are not final when the look for a word-by-word copy failed or was cut off', async () => {
+  const exact = copy(1, byLine());
+  for (const how of ['failed', 'skipped', 'answered']) {
+    let wanted = true;
+    const fetchFn = fakeFetch((url) => {
+      if (url.includes('/api/get')) return (wanted = how !== 'skipped'), jsonResponse(200, exact);
+      return how === 'failed' ? jsonResponse(503, {}) : jsonResponse(200, []);
+    });
+    const { provider, first } = lookup(fetchFn, { backupFirst: false, opts: { wanted: () => wanted } });
+    await first;
+    await settled();
+    wanted = true;
+    assert.equal(Boolean((await provider.get(NIGHT)).incomplete), how !== 'answered', how);
+  }
+});
+
+test('a song skipped and returned to is not saved as having no lyrics', async () => {
+  let wanted = true;
+  let answer;
+  const { first } = lookup(fakeFetch((url) => ((wanted = !url.includes('/api/get')), jsonResponse(url.includes('/api/get') ? 404 : 200, []))), {
+    backup: () => new Promise((r) => (answer = r)),
+    opts: { wanted: () => wanted },
+  });
+  await settled();
+  wanted = true; // back again before the relay has answered
+  answer(null);
+  const r = await first;
+  assert.deepEqual([r.status, r.incomplete], ['none', true]);
 });

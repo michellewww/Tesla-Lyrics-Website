@@ -48,6 +48,7 @@ export function createAuth({
   navigate = (url) => globalThis.location.assign(url),
   now = () => Date.now(),
   cryptoImpl = globalThis.crypto,
+  wait = (ms) => new Promise((r) => setTimeout(r, ms)),
 }) {
   let refreshing = null;
 
@@ -172,6 +173,15 @@ export function createAuth({
         } catch (e) {
           // invalid_grant = refresh token revoked/expired; anything else is likely transient.
           if (e instanceof AuthError && e.code === 'invalid_grant') {
+            // Another window may have used this token a moment ago (each works only once)
+            // and be about to save the new one: use that instead of logging both out.
+            for (let i = 0; i < 6; i++) {
+              const newer = readTokens();
+              if (newer?.accessToken && newer.refreshToken !== t.refreshToken) return newer.accessToken;
+              await wait(500);
+            }
+            const last = readTokens();
+            if (last?.accessToken && last.refreshToken !== t.refreshToken) return last.accessToken;
             storage.removeItem(KEY_TOKENS);
             return null;
           }

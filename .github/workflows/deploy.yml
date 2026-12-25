@@ -22,6 +22,8 @@ jobs:
         with:
           node-version: 22
       - run: npm test
+      # The unit tests can't see a page that fails to start; this opens it in Chrome.
+      - run: npm run smoke
 
   deploy:
     # Pull requests only run the tests; pushes to main publish the site.

@@ -117,14 +117,14 @@ test('player commands use the right method/path and report Premium errors', asyn
   );
 });
 
-test('englishNames asks Spotify in English and ignores a track that changed meanwhile', async () => {
+test('namesIn asks Spotify in that language and ignores a track that changed meanwhile', async () => {
   const fetchFn = fakeFetch(() => jsonResponse(200, TRACK_RESPONSE));
   const sp = createSpotify({ auth: fakeAuth(), fetchFn });
-  const names = await sp.englishNames('t1');
+  const names = await sp.namesIn('t1', 'en');
   assert.equal(fetchFn.calls[0].init.headers['Accept-Language'], 'en');
   assert.equal(fetchFn.calls[0].init.headers.Authorization, 'Bearer AT');
   assert.deepEqual(names, { name: 'Song', artists: ['Artist A', 'Artist B'], album: 'Album' });
-  assert.equal(await sp.englishNames('other-track'), null);
+  assert.equal(await sp.namesIn('other-track', 'en'), null);
   await sp.namesIn('t1', 'zh-TW');
   assert.equal(fetchFn.calls[2].init.headers['Accept-Language'], 'zh-TW');
 });
@@ -239,4 +239,23 @@ test('playerReachable says whether Spotify has an active, controllable player, w
   assert.deepEqual(await reply([{ name: "Someone's Tesla", type: 'Automobile', is_active: false }]), { ok: false, summary: '1 listed: Automobile - none active' });
   assert.deepEqual(await reply([]), { ok: false, summary: '0 listed: none - none active' });
   assert.equal((await reply([{ type: 'Speaker', is_active: true, is_restricted: true }])).ok, false);
+});
+
+test('without a readable Retry-After the wait doubles up to half a minute, until a request works', async () => {
+  let t = 0;
+  let busy = true;
+  const fetchFn = fakeFetch(() => (busy ? jsonResponse(429, { error: { message: 'API rate limit exceeded' } }) : jsonResponse(200, TRACK_RESPONSE)));
+  const sp = createSpotify({ auth: fakeAuth(), fetchFn, now: () => t });
+  const waits = [];
+  for (let i = 0; i < 5; i++) {
+    const e = await sp.nowPlaying().catch((x) => x);
+    assert.match(e.message, /rate limit exceeded/);
+    waits.push(e.retryAfterSec);
+    t += e.retryAfterSec * 1000;
+  }
+  assert.deepEqual(waits, [5, 10, 20, 30, 30]);
+  busy = false;
+  await sp.nowPlaying();
+  busy = true;
+  assert.equal((await sp.nowPlaying().catch((x) => x)).retryAfterSec, 5);
 });

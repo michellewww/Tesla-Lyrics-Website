@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanTitle, mainTitle, normalize, pickBest, sameArtist, sameTitle } from '../public/js/match.js';
+import { cleanTitle, isLive, mainTitle, normalize, pickBest, sameArtist, sameTitle } from '../public/js/match.js';
 
 test('cleanTitle strips Spotify-style decorations', () => {
   assert.equal(cleanTitle('Song Name - Remastered 2011'), 'Song Name');
@@ -83,4 +83,18 @@ test('a shared surname is not enough for an artist match', () => {
 test('comma-separated CJK artists are separate people', () => {
   assert.ok(sameArtist('李荣浩, 张惠妹', '张惠妹'));
   assert.ok(!sameArtist('李荣浩, 张惠妹', '李宇春'));
+});
+
+test('a name written in both scripts matches either, a cover or an imitator does not', () => {
+  for (const [credit, name] of [['G.E.M.邓紫棋', '邓紫棋'], ['G.E.M.邓紫棋', 'G.E.M.'], ['林俊傑 JJ Lin', 'JJ Lin'], ['JJ Lin (林俊傑)', '林俊傑'], ['五月天 (Mayday)', '五月天'], ['周杰伦，费玉清', '费玉清']]) {
+    assert.equal(sameArtist(credit, name), true, `${credit} = ${name}`);
+  }
+  for (const [credit, name] of [['DJ阿福', '阿福'], ['HF薛之谦', '薛之谦'], ['某某 (Cover 林俊傑)', '林俊傑'], ['某某（翻唱 林俊傑）', '林俊傑']]) {
+    assert.equal(sameArtist(credit, name), false, `${credit} ≠ ${name}`);
+  }
+});
+
+test('isLive reads the decoration of a title, not the title', () => {
+  for (const args of [['Song - Live'], ['Song (Live at Wembley)'], ['修煉愛情 - Live'], ['歌 (现场版)'], ['Song', 'Timeline Live'], ['歌', '某某演唱會']]) assert.equal(isLive(...args), true, args.join(' / '));
+  for (const args of [['Live Forever'], ['Song'], ['Song', 'Long Live the King'], ['Live Your Life']]) assert.equal(isLive(...args), false, args.join(' / '));
 });

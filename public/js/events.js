@@ -1,19 +1,19 @@
 // A short, saved list of notable things that happened (a song change, an empty reply
 // from Spotify, a failed request…), each with the time. Problems that are hard to catch
 // in the act can be read back afterwards from the Debug section of the settings.
-const KEY = 'debug:events';
+export const EVENTS_KEY = 'debug:events';
 
 export function createEventLog({ storage, now = () => Date.now(), keep = 14 } = {}) {
   let list = [];
   try {
-    const saved = JSON.parse(storage?.getItem(KEY));
+    const saved = JSON.parse(storage?.getItem(EVENTS_KEY));
     if (Array.isArray(saved)) list = saved.filter((e) => e && Number.isFinite(e.at) && typeof e.text === 'string').slice(-keep);
   } catch {
     /* nothing saved */
   }
   const save = () => {
     try {
-      storage?.setItem(KEY, JSON.stringify(list));
+      storage?.setItem(EVENTS_KEY, JSON.stringify(list));
     } catch {
       /* only a diagnostic */
     }

@@ -5,8 +5,9 @@
 // when Spotify hears from the player as each song starts and then loses track of it within
 // seconds. Clearing the screen made the lyrics vanish. So while a song is playing, an
 // empty reply is not believed: the song stays and the lyrics keep running on the app's own
-// clock until the song would have ended. If the music really was stopped, the lyrics run
-// on to the end of that one song, which is the lesser evil.
+// clock until the song would have ended, and a little longer, because Spotify often hears
+// of the next song a few seconds after it began. If the music really was stopped, the
+// lyrics run on to the end of that one song, which is the lesser evil.
 //
 // A paused song has no end to wait for, so it only gets a short grace period.
 //
@@ -14,7 +15,7 @@
 // a command of its own (the "report again" request of nudge.js), which Spotify can answer
 // by dropping what it knew. The caller then stops sending those for a while.
 const GRACE_MS = 8000;
-const AFTER_COMMAND_MS = 12_000; // "right after" a command of ours
+const AFTER_COMMAND_MS = 4000; // "right after" a command of ours
 const MAX_HOLD_MS = 12 * 60_000;
 
 export function createEmptyGuard({ now = () => performance.now() } = {}) {
@@ -37,7 +38,7 @@ export function createEmptyGuard({ now = () => performance.now() } = {}) {
         since = t;
         blamed = sinceCommandMs <= AFTER_COMMAND_MS;
         const rest = Number.isFinite(remainingMs) ? Math.max(0, remainingMs) : 0;
-        until = t + Math.min(MAX_HOLD_MS, Math.max(GRACE_MS, rest));
+        until = t + Math.min(MAX_HOLD_MS, rest + GRACE_MS);
       }
       return { hold: t < until, first, blamed };
     },

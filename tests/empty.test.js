@@ -4,14 +4,16 @@ import { createEmptyGuard } from '../public/js/empty.js';
 import { createNudger } from '../public/js/nudge.js';
 import { memoryStorage } from './helpers.js';
 
-test('while a song is playing, empty replies do not clear it until the song would have ended', () => {
+test('while a song is playing, empty replies do not clear it until a little after the song would have ended', () => {
   let t = 0;
   const g = createEmptyGuard({ now: () => t });
   assert.deepEqual(g.empty({ remainingMs: 120_000 }), { hold: true, first: true, blamed: false });
   t = 60_000;
   assert.deepEqual(g.empty({ remainingMs: 60_000 }), { hold: true, first: false, blamed: false });
   assert.equal(g.holding(), true);
-  t = 121_000; // the song has ended by now
+  t = 125_000; // it has ended, but Spotify often hears of the next one a few seconds late
+  assert.equal(g.empty({}).hold, true);
+  t = 128_500;
   assert.equal(g.empty({}).hold, false);
   // A proper reply ends the run; the next one is judged afresh.
   g.ok();

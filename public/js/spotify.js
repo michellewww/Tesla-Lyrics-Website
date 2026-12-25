@@ -13,8 +13,8 @@ export class AuthRequiredError extends Error {
 }
 
 export class RateLimitError extends Error {
-  constructor(retryAfterSec) {
-    super(`Rate limited by Spotify; retry in ${retryAfterSec}s`);
+  constructor(retryAfterSec, why = '') {
+    super(`Rate limited by Spotify; retry in ${retryAfterSec}s${why ? ` (${why})` : ''}`);
     this.name = 'RateLimitError';
     this.retryAfterSec = retryAfterSec;
   }
@@ -99,6 +99,9 @@ export function createSpotify({ auth, fetchFn = (...a) => globalThis.fetch(...a)
   // has passed. A command the user just tapped (play, pause, skip, seek) is still sent:
   // refusing it here would make the buttons dead whenever polling had been turned away.
   let blockedUntil = 0;
+  // Browsers usually can't read how long to wait, so the wait doubles, up to half a minute:
+  // while waiting, the app can't see a song change.
+  let refusals = 0;
 
   /** `timing`, if given, receives when the request went out and when the response arrived. */
   async function api(method, path, { query, headers, timing } = {}, retried = false) {
@@ -116,7 +119,7 @@ export function createSpotify({ auth, fetchFn = (...a) => globalThis.fetch(...a)
         signal,
       });
       if (timing) timing.received = now();
-      const skipBody = res.status === 204 || res.status === 401 || res.status === 429;
+      const skipBody = res.status === 204 || res.status === 401;
       return { res, text: skipBody ? '' : await res.text() };
     });
     if (timing) timing.url = `${API}${path}${qs}`;
@@ -129,10 +132,18 @@ export function createSpotify({ auth, fetchFn = (...a) => globalThis.fetch(...a)
     if (res.status === 401) throw new AuthRequiredError();
     if (res.status === 429) {
       const retryAfter = Number(res.headers.get('Retry-After'));
-      const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 5;
+      const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : Math.min(30, 5 * 2 ** refusals);
+      if (now() >= blockedUntil) refusals++;
       blockedUntil = now() + wait * 1000;
-      throw new RateLimitError(wait);
+      let why = '';
+      try {
+        why = String(JSON.parse(text).error.message).slice(0, 60);
+      } catch {
+        /* no reason given */
+      }
+      throw new RateLimitError(wait, why);
     }
+    refusals = 0;
     if (res.status === 204) return null;
 
     let body = null;
@@ -212,14 +223,6 @@ export function createSpotify({ auth, fetchFn = (...a) => globalThis.fetch(...a)
     },
     /** Set the repeat mode: 'off', 'context' or 'track'. */
     setRepeat: (mode) => api('PUT', '/me/player/repeat', { query: { state: mode } }),
-    /**
-     * The playing track's names in English. Spotify localises names (notably Chinese,
-     * Japanese and Korean artists) by the browser's language, while LRCLIB often has
-     * the English ones. Returns null if a different track is playing by now.
-     */
-    async englishNames(trackId) {
-      return this.namesIn(trackId, 'en');
-    },
     /**
      * The current track's names as Spotify shows them in `language` ('en', 'zh-TW', …).
      * Returns null if a different track is playing by now.

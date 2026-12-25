@@ -35,10 +35,13 @@ export function issueFor(message) {
   const plain = song.replace(/[^\p{L}\p{N} '&().,!?-]/gu, '').slice(0, 40).trim();
   return {
     title: `Report ${id} · ${when} UTC${plain ? ` · ${plain}` : ''}`,
-    body: `Sent from the app's Report button.\n\n\`\`\`text\n${text}\n\`\`\`\n\n${MARK} ${message.id}`,
+    body: `Posted on the public report channel, normally by the app's Report button (anyone can post there).\n\n\`\`\`text\n${text}\n\`\`\`\n\n${MARK} ${message.id}`,
     labels: [LABEL],
   };
 }
+
+/** Whether a message looks like one of the app's reports. The channel is open to anyone. */
+export const isReport = (message) => /^Report [A-Z0-9]{4} ·/.test(message.message);
 
 /** Messages not yet filed, given the bodies of the existing report issues. */
 export function unfiled(messages, existingBodies) {
@@ -53,7 +56,11 @@ async function main() {
   if (!topic) return console.log('No report topic configured: nothing to do.');
   if (!repo || !token) throw new Error('GITHUB_REPOSITORY and GITHUB_TOKEN are required');
 
-  const waiting = parseMessages(await (await fetch(`https://ntfy.sh/${encodeURIComponent(topic)}/json?poll=1&since=12h`)).text());
+  // Anything but a proper answer stops the job with an error: reports wait for 12 hours, so
+  // the next runs still get them, and nothing is lost or filed twice unnoticed.
+  const channel = await fetch(`https://ntfy.sh/${encodeURIComponent(topic)}/json?poll=1&since=12h`);
+  if (!channel.ok) throw new Error(`ntfy.sh answered ${channel.status}`);
+  const waiting = parseMessages(await channel.text()).filter(isReport);
   if (!waiting.length) return console.log('No reports waiting.');
 
   const api = (path, init = {}) =>
@@ -62,8 +69,9 @@ async function main() {
       headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json', ...init.headers },
     });
   // The latest issues of any kind: the list filtered by label lags behind new issues.
-  const existing = await (await api('/issues?state=all&per_page=100&sort=created&direction=desc')).json();
-  const fresh = unfiled(waiting, Array.isArray(existing) ? existing.map((i) => i.body) : []).slice(0, MAX_PER_RUN);
+  const listed = await api('/issues?state=all&per_page=100&sort=created&direction=desc');
+  if (!listed.ok) throw new Error(`Could not read the existing issues: ${listed.status}`);
+  const fresh = unfiled(waiting, (await listed.json()).map((i) => i.body)).slice(0, MAX_PER_RUN);
   console.log(`${waiting.length} waiting, ${fresh.length} to file.`);
   if (!fresh.length) return;
 

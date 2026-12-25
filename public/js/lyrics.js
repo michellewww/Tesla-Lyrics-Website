@@ -1,21 +1,27 @@
 // Lyrics lookup via LRCLIB (https://lrclib.net) — free, no API key, CORS-enabled.
 // Prefers word-level timing (Lyricsfile) > line-synced LRC > plain text.
 import { parseLrc, parseLyricsfile, parsePlain } from './lrc.js';
-import { cleanTitle, normalize, pickBest } from './match.js';
+import { mainTitle, normalize, pickBest } from './match.js';
 import { withDeadline } from './net.js';
 
+const CACHE_ROOT = 'lyrics:';
 // Bumped whenever matching changes in a way that makes saved results untrustworthy.
-const CACHE_VERSION = 'lyrics:v3:';
-const OLD_CACHES = ['lyrics:v2:'];
-const CACHE_MAX = 80;
-const MISS_TTL_MS = 24 * 60 * 60 * 1000; // a miss is re-checked after a day (LRCLIB grows)
+const CACHE_VERSION = `${CACHE_ROOT}v4:`;
+const CACHE_MAX = 300; // songs; a few KB each, and browsers give a site about 5 MB
+const MISS_TTL_MS = 24 * 60 * 60 * 1000; // anything short of timed lyrics is re-checked after a day
 const INCOMPLETE_TTL_MS = 10 * 60 * 1000; // a search cut short by an error is retried after 10 min
 // Synced lyrics are only trusted as-is when the record is this close in length to Spotify's
 // track (LRCLIB's own exact match uses ±2 s). A version a few seconds longer or shorter
 // usually has a different intro, so every line is off by about that much for the whole song.
 const SAME_LENGTH_SEC = 2;
-// How long word-by-word lyrics from LRCLIB are waited for once another source has answered.
-const WORD_TIMING_WAIT_MS = 4000;
+// Two copies whose lines start this close together (the median line) are timed alike. Real
+// copies of a song differ by up to about half a second; badly timed ones by a second or more.
+const SAME_TIMING_MS = 600;
+// How long the preferred source is waited for once the other one has timed lyrics.
+const PREFERRED_WAIT_MS = 1500;
+// ...and how long a doubtful match waits for something better before it is shown.
+const UNSURE_WAIT_MS = 4000;
+const MAX_FAILURES = 2; // failed requests before the rest of a search is given up
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const HAN = /\p{Script=Han}/u;
 const KANA_HANGUL = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -38,6 +44,8 @@ async function loadTraditional() {
   }
 }
 
+class RateLimited extends Error {}
+const LATE = Symbol('no answer yet');
 const unique = (list) => [...new Set(list.filter(Boolean))];
 
 /** Of two records, the one whose length is closer to `durationSec`. */
@@ -46,10 +54,15 @@ function closer(a, b, durationSec) {
   return Math.abs(b.duration - durationSec) < Math.abs(a.duration - durationSec) ? b : a;
 }
 
-/** A record's lyrics as one run of comparable characters: no timestamps, spaces or punctuation. */
-function lyricText(record, fold) {
-  const text = String(record?.plainLyrics || record?.syncedLyrics || '').replace(/[[<]\d+:\d+(?:[.:]\d+)?[\]>]/g, '');
-  return normalize(fold ? fold(text) : text).replace(/\s+/g, '');
+/** Text as comparable characters: one script, no spaces or punctuation. */
+const comparable = (text, fold) => normalize(fold ? fold(text) : text).replace(/\s+/g, '');
+
+/** The words of a record, or of a result made from one, as one run of comparable characters. */
+function lyricText(x, fold) {
+  const text = x?.lines
+    ? x.lines.map((l) => l.text).join('\n')
+    : String(x?.plainLyrics || x?.syncedLyrics || '').replace(/[[<]\d+:\d+(?:[.:]\d+)?[\]>]/g, '');
+  return comparable(text, fold);
 }
 
 const GRAM = 5;
@@ -73,7 +86,66 @@ export function sameLyrics(a, b, fold) {
   for (const g of small) if (large.has(g)) shared++;
   return shared / small.size >= 0.5;
 }
-const timed = (results) => (Array.isArray(results) ? results.filter((r) => r?.duration) : []);
+
+/**
+ * Pairs up the lines of two copies of the same lyrics, in order: [[line of a, line of b], …].
+ * Lines count as the same when they begin alike (copies break lines in different places).
+ */
+function pairLines(a, b, fold, chars = 5) {
+  const keyed = (x) =>
+    (x.lines || toResult(x).lines)
+      .filter((l) => l.text && l.time !== null)
+      .map((line) => ({ line, key: comparable(line.text, fold).slice(0, chars) }))
+      .filter((l) => l.key.length >= Math.min(chars, 4));
+  const theirs = keyed(b);
+  const pairs = [];
+  let from = 0;
+  for (const mine of keyed(a)) {
+    const at = theirs.findIndex((l, i) => i >= from && i < from + 12 && l.key === mine.key);
+    if (at < 0) continue;
+    pairs.push([mine.line, theirs[at].line]);
+    from = at + 1;
+  }
+  return pairs;
+}
+
+/**
+ * Whether two copies of the same lyrics start their lines at about the same times.
+ * null when too few of their lines can be paired to tell.
+ */
+export function sameTiming(a, b, fold) {
+  const gaps = pairLines(a, b, fold).map(([x, y]) => Math.abs(x.time - y.time)).sort((x, y) => x - y);
+  if (!gaps.length) return null;
+  return gaps[gaps.length >> 1] <= SAME_TIMING_MS;
+}
+
+/** The lines of `result`, with the translations another copy of the same lyrics has for them. */
+function addTranslations(result, from, fold) {
+  if (result.lines.some((l) => l.translation)) return;
+  for (const [line, other] of pairLines(result, from, fold, 200)) if (other.translation) line.translation = other.translation;
+}
+
+/**
+ * pickBest(), except that a copy whose timing most other copies of that length contradict is
+ * passed over: some records have every line a second early or late. `only` limits what may
+ * be picked; every copy still has its say.
+ */
+export function pickTrusted(results, want, only = () => true) {
+  if (!Array.isArray(results)) return null;
+  const sameLength = (r) => !want.durationSec || !r.duration || Math.abs(r.duration - want.durationSec) <= SAME_LENGTH_SEC;
+  let pool = results.filter((r) => r && only(r));
+  const first = pickBest(pool, want);
+  if (!first?.syncedLyrics || !sameLength(first)) return first;
+  const near = results.filter((r) => r?.syncedLyrics && sameLength(r) && pickBest([r], want)).slice(0, 8);
+  for (let best = first; best?.syncedLyrics && sameLength(best); best = pickBest(pool, want)) {
+    const votes = near.filter((r) => r !== best).map((r) => sameTiming(best, r, want.fold)).filter((v) => v !== null);
+    const against = votes.filter((agrees) => !agrees).length;
+    if (votes.length < 2 || against * 2 <= votes.length) return best;
+    pool = pool.filter((r) => r !== best);
+  }
+  return first;
+}
+const withLength = (results) => (Array.isArray(results) ? results.filter((r) => r?.duration) : []);
 
 /**
  * Turn an LRCLIB record (or null) into what the UI renders:
@@ -108,14 +180,33 @@ export function toResult(record) {
   return { status: 'none', lines: [] };
 }
 
+/** Every key in `storage`, or [] when it can't list them. */
+function keysOf(storage) {
+  try {
+    if (typeof storage?.key === 'function') return Array.from({ length: storage.length }, (_, i) => storage.key(i));
+    return storage?.keys?.() ?? [];
+  } catch {
+    return [];
+  }
+}
+
+/** Remove saved lyrics: all of them, or all but those whose key starts with `keep`. */
+export function clearSavedLyrics(storage, keep = null) {
+  for (const key of keysOf(storage)) {
+    if (key?.startsWith(CACHE_ROOT) && !(keep && key.startsWith(keep))) storage.removeItem(key);
+  }
+}
+
 export function createLyricsProvider({
   base = 'https://lrclib.net',
   client = '',
   fetchFn = (...a) => globalThis.fetch(...a),
   storage = globalThis.localStorage,
   now = () => Date.now(),
+  wait = (ms) => new Promise((r) => setTimeout(r, ms)),
   timeoutMs = 10_000,
-  // Optional second source (QQ Music, see qq.js): async (track, { en, fold }) → record | null.
+  // Optional second source (NetEase or QQ Music, see netease.js and qq.js):
+  // async (track, { en, fold, sameNames, wanted }) → record | null.
   // Asked only when LRCLIB has no timed lyrics for the song.
   backup = null,
   // true: ask `backup` first and use LRCLIB only when it has no timed lyrics.
@@ -129,21 +220,15 @@ export function createLyricsProvider({
   const CACHE_PREFIX = cacheTag ? `${CACHE_VERSION}${cacheTag}:` : CACHE_VERSION;
   const CACHE_INDEX = `${CACHE_PREFIX}index`;
   const memory = new Map();
-  // Results saved by an older version of the matching (some were the wrong song).
-  for (const old of OLD_CACHES) {
-    try {
-      for (const id of JSON.parse(storage?.getItem(`${old}index`) || '[]')) storage.removeItem(old + id);
-      storage?.removeItem(`${old}index`);
-    } catch {
-      /* nothing saved, or storage unavailable */
-    }
-  }
+  // Results saved by older versions (some were the wrong song) would otherwise stay forever.
+  clearSavedLyrics(storage, CACHE_PREFIX);
   const inflight = new Map(); // track id → lookup in progress (shared by repeat callers)
+  const listeners = new Map(); // track id → who to tell when better lyrics turn up
   const generation = new Map(); // track id → bumped by forget(), so older lookups don't save
   let pausedUntil = 0; // after a 429, LRCLIB asks clients to wait (Retry-After)
 
   async function request(path, params) {
-    if (now() < pausedUntil) throw new Error('LRCLIB rate limit: waiting before retrying');
+    if (now() < pausedUntil) throw new RateLimited('LRCLIB rate limit: waiting before retrying');
     const url = new URL(path, base);
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
@@ -155,65 +240,68 @@ export function createLyricsProvider({
       if (res.status === 429) {
         const retryAfter = Number(res.headers?.get?.('Retry-After'));
         pausedUntil = now() + (Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 30) * 1000;
-        throw new Error('LRCLIB rate limit');
+        throw new RateLimited('LRCLIB rate limit');
       }
       if (!res.ok) throw new Error(`LRCLIB error ${res.status}`);
       return res.json();
     });
   }
 
-  const good = (r) => Boolean(r && (r.syncedLyrics || r.instrumental));
+  const hasTimes = (r) => Boolean(r?.syncedLyrics);
+  const isWordTimed = (r) => Boolean(r) && toResult(r).wordSynced === true;
 
   /**
-   * Steps 1–3 for one set of names. Returns { found } for a synced/instrumental record of the
-   * same length, otherwise { far, fallback }: a synced record of a different-length version
-   * (timing likely off) and/or a plain-lyrics match.
+   * One lookup. Returns { record, incomplete, translations?, swap }:
+   *   incomplete: an error cut the search short, so better lyrics may still exist and the
+   *     result shouldn't be kept for long
+   *   translations: another copy of the same lyrics, to take the translated lines from
+   *   swap: whether the record is worth replacing what `show` was given earlier
+   * `show(record)` is called once as soon as there are timed lyrics worth showing while the
+   * search for better ones goes on.
    */
-  async function searchByNames({ name, artists, album }, durationSec, fold, req) {
-    const sameLength = (r) => !durationSec || !r?.duration || Math.abs(r.duration - durationSec) <= SAME_LENGTH_SEC;
-    let far = null;
-    const artist = artists?.[0] || '';
-    const title = cleanTitle(name) || name;
-
-    // 1) Exact signature match — the fastest and most accurate path.
-    const exact = await req('/api/get', {
-      track_name: name,
-      artist_name: artist,
-      album_name: album,
-      duration: durationSec,
-    });
-    if (good(exact)) return { found: exact };
-    let fallback = exact; // plain-only match; keep looking for a synced one
-
-    // 2) Structured search with the cleaned-up title.
-    const structured = await req('/api/search', { track_name: title, artist_name: artist });
-    // LRCLIB's search is fuzzy, so every result is checked here: same song name and same
-    // artist. A near miss is not shown — another source can still have the song.
-    let best = pickBest(structured, { durationSec, artist, title, fold, exact: true });
-    if (good(best) && sameLength(best)) return { found: best };
-    if (good(best)) far = best;
-    else fallback ||= best;
-
-    // 3) Free-text search, verified against artist and title.
-    const free = await req('/api/search', { q: `${title} ${artist}`.trim() });
-    best = pickBest(free, { durationSec, artist, title, fold, exact: true });
-    if (good(best) && sameLength(best)) return { found: best };
-    if (good(best)) far = closer(far, best, durationSec);
-    else fallback ||= best;
-    return { far, fallback: fallback || null };
-  }
-
-  async function lookup(track, alternates) {
+  async function lookup(track, { alternates, wanted, show }) {
     const durationSec = track.durationMs ? Math.round(track.durationMs / 1000) : undefined;
+    const sameLength = (r) => Boolean(r?.duration && durationSec && Math.abs(r.duration - durationSec) <= SAME_LENGTH_SEC);
     const namesOf = (v) => [v.name, ...(v.artists || []), v.album || ''].join(' ');
+
+    // A failed request (network, server, rate limit) doesn't end the search at once — the
+    // next one may work — but it doesn't go on for ever either. What was found is kept;
+    // only if nothing was found is the error reported. Nothing more is asked once the
+    // song has been skipped. Each question is asked once, however often it comes up.
+    let failure = null;
+    let failures = 0;
+    let skipped = false; // the song was skipped at some point (it may be back by now)
+    const gone = () => skipped || (skipped = !wanted());
+    const answers = new Map();
+    const req = (path, params) => {
+      const key = `${path}?${JSON.stringify(params)}`;
+      if (answers.has(key)) return answers.get(key);
+      if (failures >= MAX_FAILURES || gone()) return Promise.resolve(null);
+      const answer = request(path, params).catch((e) => {
+        failure = e;
+        failures += e instanceof RateLimited ? MAX_FAILURES : 1;
+        return null;
+      });
+      answers.set(key, answer);
+      return answer;
+    };
+    const exactly = ({ name, artists, album }) => req('/api/get', { track_name: name, artist_name: artists?.[0] || '', album_name: album, duration: durationSec });
+    const freely = ({ name, artists }) => req('/api/search', { q: `${mainTitle(name) || name} ${artists?.[0] || ''}`.trim() });
+
+    // Asked under the names as given while the other ones are fetched: it is needed anyway.
+    exactly(track);
+
     // Spotify shows names in the browser's language: 李荣浩 or "Ronghao Li", 林俊傑 or
     // "JJ Lin". `alternates` gives the same track's names in the other language (English
     // for Chinese names, Chinese for Latin ones), so every source can be searched and
     // checked under either. `en` holds them once known.
     let en = null;
+    let sameNames = false; // Spotify has no other names for this track
     const askAlternates = async (limitMs) => {
       const other = await withDeadline(limitMs, () => Promise.resolve().then(alternates)).catch(() => null);
-      if (other?.name && (other.name !== track.name || other.artists?.[0] !== track.artists?.[0])) en = other;
+      if (!other?.name) return; // no answer: not known (see `cutShort`)
+      if (other.name !== track.name || other.artists?.[0] !== track.artists?.[0]) en = other;
+      else sameNames = true;
     };
     // Asked up front: names all in Latin letters may still be a Chinese song (an
     // English-language browser), which decides the source that goes first, and every
@@ -227,31 +315,21 @@ export function createLyricsProvider({
     const chinese = HAN.test(names) && !KANA_HANGUL.test(names);
     const fold = localized ? await loadFold() : undefined;
 
-    // A failed request (network, server, rate limit) ends the search but keeps whatever
-    // was already found; only if nothing was found is the error reported.
-    let failure = null;
-    const req = async (path, params) => {
-      if (failure) return null;
-      try {
-        return await request(path, params);
-      } catch (e) {
-        failure = e;
-        return null;
-      }
-    };
-    const hit = (record) => ({ record, incomplete: false });
+    let backupFailed = false;
+    /** Something didn't answer (or wasn't asked any more), so this may not be the last word. */
+    const cutShort = () => Boolean(failure) || backupFailed || gone() || Boolean(alternates && !en && !sameNames) || (localized && !fold);
+    const hit = (record, more) => ({ record, incomplete: false, ...more });
 
-    // The other source (QQ Music), asked once per set of names. Its errors never fail the lookup.
+    // The other source, asked once per set of names. Its errors never fail the lookup.
     let asked = null;
     let askedWithEn = false;
-    let backupFailed = false;
     const askBackup = () => {
       if (asked) return asked;
       askedWithEn = Boolean(en);
       asked = !backup
         ? Promise.resolve(null)
         : Promise.resolve()
-            .then(() => backup(track, { en, fold }))
+            .then(() => backup(track, { en, fold, sameNames, wanted }))
             .catch((e) => {
               console.warn('Backup lyrics lookup failed', e);
               backupFailed = true;
@@ -260,105 +338,184 @@ export function createLyricsProvider({
       return asked;
     };
 
+    let enough = false; // timed lyrics are in hand: LRCLIB's search can stop
+
+    /**
+     * Steps 1–3 for one set of names. Returns { found } for a timed record of the same
+     * length, otherwise what else turned up: `far`, a timed record of a different-length
+     * version (timing likely off), `words`, a match without times, and `instrumental`.
+     */
+    async function searchByNames(v) {
+      const want = { durationSec, artist: v.artists?.[0] || '', title: mainTitle(v.name) || v.name, name: v.name, fold, exact: true };
+      let far = null;
+      let words = null;
+      let instrumental = null;
+      const take = (record) => {
+        if (!record) return;
+        if (hasTimes(record)) far = closer(far, record, durationSec);
+        else if (record.plainLyrics) words ||= record;
+        else if (record.instrumental) instrumental ||= record;
+      };
+
+      // 1) Exact signature match — the fastest and most accurate path.
+      const exact = await exactly(v);
+      if (hasTimes(exact) || exact?.instrumental) return { found: exact };
+      take(exact); // without times; keep looking for a timed one
+
+      // 2) Structured search with the bare title: Spotify adds notes to titles ("- 電影《…》
+      //    主題曲", "- From …") that LRCLIB doesn't have. 3) Free-text search.
+      // LRCLIB's search is fuzzy, so every result is checked here: same song name and same
+      // artist. A near miss is not shown — another source can still have the song.
+      for (const search of [() => req('/api/search', { track_name: want.title, artist_name: want.artist }), () => freely(v)]) {
+        if (enough) break;
+        const best = pickTrusted(await search(), want);
+        if (hasTimes(best) && (!durationSec || !best.duration || sameLength(best))) return { found: best };
+        take(best);
+      }
+      return { far, words, instrumental };
+    }
+
     const viaLrclib = async () => {
-      const first = await searchByNames(track, durationSec, fold, req);
+      const first = await searchByNames(track);
       if (first.found) return hit(first.found);
-      let fallback = first.fallback;
-      let far = first.far;
+      let { far, words, instrumental } = first;
 
       // 4) The same search under the track's names in the other language; LRCLIB often
       //    files Chinese artists under their English names, or the other way round.
-      if (localized && !failure) {
+      if (localized && !enough) {
         // Optional extra: never let it hold up the remaining searches.
-        if (!en && alternates) await askAlternates(Math.min(timeoutMs, 5000));
+        if (!en && !sameNames && alternates && wanted()) await askAlternates(Math.min(timeoutMs, 5000));
         if (en) {
-          const second = await searchByNames(en, durationSec, fold, req);
+          const second = await searchByNames(en);
           if (second.found) return hit(second.found);
-          fallback ||= second.fallback;
           far = closer(far, second.far, durationSec);
-          // It was asked before the English names were known and found nothing: ask again.
+          words ||= second.words;
+          instrumental ||= second.instrumental;
+          // It was asked before the other names were known and found nothing: ask again.
           if (asked && !askedWithEn && !backupFailed && !(await asked)) asked = null;
         }
       }
 
-      // Returns { record, incomplete }: incomplete when an error cut the search short, so
-      // a better match may still exist and the result shouldn't be kept for long.
-      // Timed lyrics from the backup come first; then a different-length version's timed
-      // lyrics from LRCLIB (`far`), which beat plain lyrics.
-      const finish = async () => {
-        const other = await askBackup();
-        if (good(other)) return hit(other);
-        const record = far || fallback || other;
-        const incomplete = Boolean(failure) || backupFailed;
-        if (record) return { record, incomplete };
-        if (failure) throw failure;
-        return { record: null, incomplete };
-      };
+      // The last searches are looser, so they need the song's length to confirm a match.
+      if (durationSec && !enough && failures < MAX_FAILURES) {
+        // Spellings to try: as given, and for Chinese also in Simplified and Traditional
+        // (Taiwan and Hong Kong forms), since LRCLIB's search treats them as different text.
+        // Each "speller" rewrites a string into one script, so related strings stay consistent.
+        const spellers = [(x) => x, fold, ...(chinese ? await loadTraditional() : [])].filter(Boolean);
+        const spellings = (text) => spellers.map((f) => f(text));
+        const artist = unique([track.artists?.[0], en?.artists?.[0]].flatMap((a) => (a ? spellings(a) : [])));
 
-      // The remaining searches are looser, so they need the song's length to confirm a match.
-      if (!durationSec || failure) return finish();
-
-      // Spellings to try: as given, and for Chinese also in Simplified and Traditional
-      // (Taiwan and Hong Kong forms), since LRCLIB's search treats them as different text.
-      // Each "speller" rewrites a string into one script, so related strings stay consistent.
-      const spellers = [(x) => x, fold, ...(chinese ? await loadTraditional() : [])].filter(Boolean);
-      const spellings = (text) => spellers.map((f) => f(text));
-      const artistNames = unique([track.artists?.[0], en?.artists?.[0]].flatMap((a) => (a ? spellings(a) : [])));
-      // Instrumental/karaoke records have no lyrics to show; in these looser searches they are
-      // much more likely to be a backing track of the song than the song itself.
-      const candidates = (results) => timed(results).filter((r) => !r.instrumental);
-
-      // 5) Title only, in each spelling — for songs whose artist LRCLIB writes in another
-      //    language than the one searched with. Still strict: the song name must be the same
-      //    (not merely contained: "Home" ≠ "Coming Home"), the artist must match one of the
-      //    known spellings, and the length must be within 2 s.
-      const titles = unique([track.name, en?.name].filter(Boolean).flatMap((t) => spellings(cleanTitle(t) || t))).slice(0, 4);
-      for (const q of titles) {
-        const results = candidates(await req('/api/search', { q }));
-        const best = pickBest(results, {
-          durationSec,
-          title: q,
-          artist: artistNames,
-          fold,
-          maxDiff: SAME_LENGTH_SEC,
-          exact: true,
-        });
-        if (good(best)) return hit(best);
-        fallback ||= best;
+        // 5) Title only, in each spelling — for songs whose artist LRCLIB writes in another
+        //    language than the one searched with. Still strict: the song name must be the same
+        //    (not merely contained: "Home" ≠ "Coming Home"), the artist must match one of the
+        //    known spellings, and the length must be within 2 s. Instrumental records are left
+        //    out: here they are more likely a backing track of the song than the song itself.
+        const titles = unique([track.name, en?.name].filter(Boolean).flatMap((t) => spellings(mainTitle(t) || t))).slice(0, 4);
+        for (const title of titles) {
+          if (enough) break;
+          const results = withLength(await req('/api/search', { q: title })).filter((r) => !r.instrumental);
+          const best = pickTrusted(results, { durationSec, title, artist, fold, maxDiff: SAME_LENGTH_SEC, exact: true });
+          if (hasTimes(best)) return hit(best);
+          words ||= best;
+        }
       }
-      return finish();
+      if (enough) return { record: null, incomplete: false };
+
+      // Timed lyrics from the other source; then a different-length version's timed lyrics,
+      // which beat words without times. A doubtful match doesn't replace LRCLIB's own words.
+      const other = await askBackup();
+      if (hasTimes(other) && !(other.unsure && (far || words))) return hit(other);
+      const record = far || words || other || instrumental;
+      if (!record && failure) throw failure;
+      return { record, incomplete: cutShort() };
     };
 
-    // With `backupFirst`, the other source's timed lyrics win. LRCLIB is searched at the
-    // same time, so a slow or failing other source costs no extra wait.
-    if (backup && backupFirst && (backupFirst !== 'cjk' || localized)) {
-      const rest = viaLrclib();
-      rest.catch(() => {}); // only reported if it ends up being the answer
-      const other = await askBackup();
-      if (!good(other)) return rest;
-      const sameLength = (r) => Boolean(r?.duration && durationSec && Math.abs(r.duration - durationSec) <= SAME_LENGTH_SEC);
-      // Matched on the title alone (it may be another recording of the song): LRCLIB's
-      // timed lyrics for a track of this exact length are the safer choice when it has them.
-      if (other.unsure) {
-        const found = await rest.catch(() => null);
-        if (found?.record !== other && good(found?.record) && sameLength(found.record)) return found;
-        return hit(other);
+    // Shown while the search goes on (at most one record).
+    let shown = null;
+    const showNow = (record) => {
+      if (shown || !record) return;
+      shown = record;
+      show(record);
+    };
+    const done = (result) => {
+      const { record } = result;
+      if (!shown || !record || record === shown) return { ...result, swap: false };
+      // Worth changing what is on the screen only if it says something else, runs
+      // differently, or can do more. Two copies of the same thing are not.
+      const swap = !sameLyrics(shown, record, fold) || sameTiming(shown, record, fold) === false || (isWordTimed(record) && !isWordTimed(shown));
+      return { ...result, swap };
+    };
+
+    /**
+     * A word-by-word copy of timed lyrics already found, if LRCLIB has one: the same words, of
+     * the same length, with its lines at the same times (some start every line a second early).
+     */
+    const matches = (record, copy) => sameLength(copy) && isWordTimed(copy) && sameLyrics(record, copy, fold) && sameTiming(record, copy, fold) === true;
+    const wordTimedCopy = async (record) => {
+      for (const v of durationSec ? [track, en].filter(Boolean) : []) {
+        const want = { durationSec, artist: unique([track.artists?.[0], en?.artists?.[0]]), title: mainTitle(v.name) || v.name, name: v.name, fold, maxDiff: SAME_LENGTH_SEC, exact: true };
+        const best = pickTrusted(await freely(v), want, (r) => r.hasWordSync);
+        if (best && matches(record, best)) return best;
       }
-      // LRCLIB's copy is preferred when it times every word — but only if it is the same
-      // length and has the same words as the other source's, which is the one trusted to
-      // be the right song. It gets a few seconds to turn up.
-      const fromLrclib = await Promise.race([rest.catch(() => null), new Promise((r) => setTimeout(r, WORD_TIMING_WAIT_MS, null))]);
-      const record = fromLrclib?.record;
-      if (record && record !== other && sameLength(record) && toResult(record).wordSynced && sameLyrics(other, record, fold)) return fromLrclib;
-      return hit(other);
+      return null;
+    };
+
+    if (backup && backupFirst && (backupFirst !== 'cjk' || localized)) {
+      // The other source is the one trusted to be the right song, so its timed lyrics win.
+      // LRCLIB is searched at the same time: it may be quicker, and it may have a copy that
+      // times every word.
+      const fromBackup = askBackup();
+      const viaRest = viaLrclib();
+      viaRest.catch(() => {}); // only reported if it ends up being the answer
+      const rest = viaRest.catch(() => null);
+
+      const quicker = await Promise.race([fromBackup.then(() => null), rest]);
+      if (hasTimes(quicker?.record) && sameLength(quicker.record)) {
+        await Promise.race([fromBackup, wait(PREFERRED_WAIT_MS)]);
+        // Still no answer: show LRCLIB's lyrics rather than keep the driver waiting.
+        const other = await Promise.race([fromBackup, Promise.resolve(LATE)]);
+        if (other === LATE) showNow(quicker.record);
+      }
+      const other = await fromBackup;
+      if (!hasTimes(other)) {
+        const result = await viaRest;
+        // Without the trusted source's word, ask it again next time.
+        return done({ ...result, incomplete: result.incomplete || backupFailed || gone() });
+      }
+      if (other.unsure) {
+        // Matched on the title alone, or another recording of the song: timed lyrics from
+        // LRCLIB for a track of this exact length are the safer choice when it has them.
+        if ((await Promise.race([rest, wait(UNSURE_WAIT_MS).then(() => LATE)])) === LATE) showNow(other);
+        const found = await rest;
+        if (found?.record !== other && hasTimes(found?.record) && sameLength(found.record)) return done(found);
+        return done(hit(other, { incomplete: Boolean(failure) || gone() }));
+      }
+      // Its lyrics are in: they can be read while a word-by-word copy is looked for.
+      enough = true;
+      const found = quicker ?? (await Promise.race([rest, Promise.resolve(null)]));
+      if (found?.record && matches(other, found.record)) return done(hit(found.record, { translations: other }));
+      showNow(other);
+      const copy = await wordTimedCopy(other);
+      return done(hit(copy || other, copy ? { translations: other } : { incomplete: Boolean(failure) || gone() }));
     }
-    return viaLrclib();
+
+    const result = await viaLrclib();
+    const { record } = result;
+    // Timed by line: show it, and see whether LRCLIB has a copy that times every word.
+    if (hasTimes(record) && !record.unsure && !isWordTimed(record) && (sameLength(record) || !record.duration)) {
+      showNow(record);
+      const copy = await wordTimedCopy(record);
+      if (copy) return done(hit(copy, { translations: record }));
+      // Not found, or not really answered: then look again another time.
+      return done({ ...result, incomplete: result.incomplete || Boolean(failure) || gone() });
+    }
+    return done(result);
   }
 
-  /** Misses and cut-short results expire; complete hits don't. */
+  /** Timed lyrics for this very version are kept; anything less is looked up again some day. */
   function expired(entry) {
-    // A different-length version is re-checked daily too, in case the right one is added.
-    const ttl = entry.incomplete ? INCOMPLETE_TTL_MS : entry.status === 'none' || entry.approximate ? MISS_TTL_MS : Infinity;
+    const final = entry.status === 'synced' && !entry.approximate;
+    const ttl = entry.incomplete ? INCOMPLETE_TTL_MS : final ? Infinity : MISS_TTL_MS;
     return Number.isFinite(ttl) && !(now() - (entry.checkedAt || 0) < ttl);
   }
 
@@ -397,55 +554,78 @@ export function createLyricsProvider({
 
   return {
     /**
+     * The song's lyrics: as soon as there are any worth showing.
      * @param {{id:string,name:string,artists:string[],album:string,durationMs:number}} track
-     * @param {{alternates?: () => Promise<{name:string,artists:string[],album:string}|null>}} [opts]
+     * @param {{alternates?: () => Promise<{name:string,artists:string[],album:string}|null>,
+     *          onBetter?: (result:object) => void, wanted?: () => boolean}} [opts]
      *   alternates: the same track's names in the other language (English for Chinese names,
-     *   Chinese for Latin ones)
+     *     Chinese for Latin ones)
+     *   onBetter: called at most once, later, when clearly better lyrics were found after all
+     *     (word by word, or the right words or times)
+     *   wanted: false once the song has been skipped, so nothing more is asked for it
      */
-    async get(track, { alternates } = {}) {
-      // The same expiry applies to the in-memory and the saved copy, so a tab left open
-      // re-checks too.
-      const inMemory = memory.get(track.id);
-      if (inMemory && !expired(inMemory)) return inMemory;
-      const cached = readCache(track.id);
-      if (cached?.status && !expired(cached)) {
-        memory.set(track.id, cached);
-        return cached;
+    async get(track, { alternates, onBetter, wanted } = {}) {
+      if (onBetter) listeners.set(track.id, onBetter);
+      const known = memory.get(track.id) ?? readCache(track.id);
+      if (known?.status && !expired(known)) {
+        memory.set(track.id, known);
+        return known;
       }
       // One lookup per track at a time: switching away and back shares it, so an older
       // lookup can't finish later and overwrite a newer result.
-      if (inflight.has(track.id)) return inflight.get(track.id);
-      const running = this.search(track, alternates).finally(() => {
-        if (inflight.get(track.id) === running) inflight.delete(track.id);
-      });
-      inflight.set(track.id, running);
-      return running;
+      if (!inflight.has(track.id)) {
+        const running = this.search(track, { alternates, wanted }).finally(() => {
+          if (inflight.get(track.id) === running) inflight.delete(track.id);
+        });
+        inflight.set(track.id, running);
+      }
+      return inflight.get(track.id);
     },
 
-    /** The uncached lookup behind get(). */
-    async search(track, alternates) {
+    /** The uncached lookup behind get(). Better lyrics that turn up later go to get()'s `onBetter`. */
+    search(track, { alternates, wanted = () => true } = {}) {
       const startedAs = generation.get(track.id) || 0;
-      const { record, incomplete } = await lookup(track, alternates);
-      const result = toResult(record);
-      if (record) result.source = record.source || 'lrclib'; // shown in the Debug section
       const durationSec = track.durationMs ? Math.round(track.durationMs / 1000) : 0;
-      // Synced lyrics from a version of a different length: timing is probably off.
-      if (result.status === 'synced' && durationSec && record?.duration && Math.abs(record.duration - durationSec) > SAME_LENGTH_SEC) {
-        result.approximate = true;
-      }
-      // Misses are re-checked after a day (LRCLIB may add the song later), and results of a
-      // search an error cut short after 10 minutes; full hits are kept. The Retry button
-      // calls forget() to search again right away.
-      const entry =
-        incomplete || result.status === 'none' || result.approximate
-          ? { ...result, checkedAt: now(), ...(incomplete ? { incomplete: true } : {}) }
-          : result;
-      // forget() (the Retry button) during the lookup makes this result out of date.
-      if ((generation.get(track.id) || 0) === startedAs) {
+      const entryFor = async ({ record, incomplete, translations }) => {
+        const result = toResult(record);
+        if (record) result.source = record.source || 'lrclib'; // shown in the Debug section
+        // Lyrics of a version of a different length, or of another recording: timing is probably off.
+        const otherLength = durationSec && record?.duration && Math.abs(record.duration - durationSec) > SAME_LENGTH_SEC;
+        if (result.status === 'synced' && (otherLength || record.approximate)) result.approximate = true;
+        if (translations) addTranslations(result, toResult(translations), await loadFold());
+        const final = result.status === 'synced' && !result.approximate && !incomplete;
+        return final ? result : { ...result, checkedAt: now(), ...(incomplete ? { incomplete: true } : {}) };
+      };
+      // forget() (the Retry button) during the lookup makes its results out of date.
+      const current = () => (generation.get(track.id) || 0) === startedAs;
+      const save = (entry) => {
+        if (!current()) return;
         memory.set(track.id, entry);
         writeCache(track.id, entry);
-      }
-      return entry;
+      };
+      return new Promise((resolve, reject) => {
+        let early = null;
+        // Shown for now; saved as incomplete until the search is over.
+        const show = (record) => {
+          early = entryFor({ record, incomplete: true }).then((entry) => {
+            save(entry);
+            resolve(entry);
+          });
+        };
+        lookup(track, { alternates, wanted, show })
+          .then(async (found) => {
+            const entry = await entryFor(found);
+            await early;
+            // Of a song skipped half-way only what is certain is kept.
+            if (wanted() || !entry.incomplete) save(entry);
+            if (!early) resolve(entry);
+            else if (found.swap && current()) listeners.get(track.id)?.(entry);
+          })
+          .catch((e) => {
+            if (early) console.warn('The search for better lyrics failed', e);
+            reject(e); // (no effect once something has been shown)
+          });
+      });
     },
 
     forget(trackId) {

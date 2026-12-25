@@ -1,7 +1,7 @@
 // Backup lyrics from QQ Music, for songs LRCLIB has no timed lyrics for (mostly Chinese
 // ones). QQ Music doesn't let web pages read its replies directly, so requests go through
 // a small relay (relay/qq-lyrics-worker.js) whose address is set in config.js.
-import { cleanTitle, sameArtist, sameTitle } from './match.js';
+import { cleanTitle, mainTitle, sameArtist, sameTitle } from './match.js';
 import { withDeadline } from './net.js';
 
 // QQ Music's version of a song may be a second or two longer or shorter than Spotify's.
@@ -117,8 +117,8 @@ export function createQQLyrics({ relay, fetchFn = (...a) => globalThis.fetch(...
       const artists = unique(versions.flatMap((v) => v.artists || []));
       const albums = unique(versions.map((v) => v.album));
       const queries = unique([
-        ...versions.map((v) => s(`${cleanTitle(v.name) || v.name} ${v.artists?.[0] || ''}`.trim())),
-        s(titles[0]),
+        ...versions.map((v) => s(`${mainTitle(v.name) || v.name} ${v.artists?.[0] || ''}`.trim())),
+        s(mainTitle(titles[0])),
       ]).slice(0, 3);
 
       const lengthDiff = (r) => Math.abs(r.duration - durationSec);

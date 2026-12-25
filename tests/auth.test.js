@@ -21,7 +21,7 @@ test('redirect URI strips query, hash and index.html', () => {
   assert.equal(redirectUriFor(new URL('http://127.0.0.1:5173/?demo')), 'http://127.0.0.1:5173/');
 });
 
-function setup({ fetchFn, storage = memoryStorage(), now = () => 1_000_000 } = {}) {
+function setup({ fetchFn, storage = memoryStorage(), now = () => 1_000_000, wait } = {}) {
   let navigatedTo = null;
   const auth = createAuth({
     clientId: 'cid',
@@ -31,6 +31,7 @@ function setup({ fetchFn, storage = memoryStorage(), now = () => 1_000_000 } = {
     fetchFn,
     navigate: (u) => (navigatedTo = u),
     now,
+    wait,
   });
   return { auth, storage, nav: () => navigatedTo };
 }
@@ -94,7 +95,7 @@ test('revoked refresh token logs the user out', async () => {
     'spotify:tokens': JSON.stringify({ accessToken: 'OLD', refreshToken: 'RT', expiresAt: 0 }),
   });
   const fetchFn = fakeFetch(() => jsonResponse(400, { error: 'invalid_grant', error_description: 'Refresh token revoked' }));
-  const { auth } = setup({ fetchFn, storage, now: () => 5 });
+  const { auth } = setup({ fetchFn, storage, now: () => 5, wait: async () => {} });
   assert.equal(await auth.getAccessToken(), null);
   assert.equal(storage.getItem('spotify:tokens'), null);
   assert.equal(auth.isLoggedIn(), false);
@@ -108,4 +109,23 @@ test('a transient refresh failure keeps the session', async () => {
   const { auth } = setup({ fetchFn, storage, now: () => 5 });
   await assert.rejects(auth.getAccessToken());
   assert.notEqual(storage.getItem('spotify:tokens'), null);
+});
+
+test('a token another window has just renewed is used instead of logging out', async () => {
+  const save = (accessToken, refreshToken) => storage.setItem('spotify:tokens', JSON.stringify({ accessToken, refreshToken, expiresAt: 0 }));
+  const storage = memoryStorage();
+  save('OLD', 'RT1');
+  const fetchFn = fakeFetch(() => jsonResponse(400, { error: 'invalid_grant' }));
+  const { auth } = setup({ fetchFn, storage, now: () => 5, wait: async () => save('NEW', 'RT2') });
+  assert.equal(await auth.getAccessToken(), 'NEW');
+  assert.equal(auth.isLoggedIn(), true);
+});
+
+test('...even when it is saved at the very last moment', async () => {
+  const storage = memoryStorage();
+  const save = (accessToken, refreshToken) => storage.setItem('spotify:tokens', JSON.stringify({ accessToken, refreshToken, expiresAt: 0 }));
+  save('OLD', 'RT1');
+  let waits = 0;
+  const { auth } = setup({ fetchFn: fakeFetch(() => jsonResponse(400, { error: 'invalid_grant' })), storage, now: () => 5, wait: async () => void (++waits === 6 && save('NEW', 'RT2')) });
+  assert.equal(await auth.getAccessToken(), 'NEW');
 });

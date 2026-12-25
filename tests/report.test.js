@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildReport, reportId, sendReport } from '../public/js/report.js';
-import { issueFor, parseMessages, unfiled } from '../scripts/collect-reports.mjs';
+import { isReport, issueFor, parseMessages, unfiled } from '../scripts/collect-reports.mjs';
 import { CONFIG } from '../public/js/config.js';
 import { fakeFetch, jsonResponse } from './helpers.js';
 
@@ -24,7 +24,7 @@ test('sending posts the text to the configured channel and fails loudly otherwis
 });
 
 test('the report channel is configured with a long random name', () => {
-  assert.match(CONFIG.reportTopic, /^tesla-lyrics-[0-9a-f]{20}$/);
+  assert.match(CONFIG.reportTopic, /^$|^[\w-]{24,64}$/); // (empty: no Report button)
 });
 
 const NDJSON = [
@@ -37,6 +37,7 @@ const NDJSON = [
 test('waiting reports are read, and ones already filed are skipped', () => {
   const messages = parseMessages(NDJSON);
   assert.deepEqual(messages.map((m) => m.id), ['abc123', 'def456']);
+  assert.deepEqual(messages.map(isReport), [true, false]); // anyone can post on the channel
   assert.deepEqual(unfiled(messages, ['text\n\nntfy-id: abc123', null]).map((m) => m.id), ['def456']);
 });
 

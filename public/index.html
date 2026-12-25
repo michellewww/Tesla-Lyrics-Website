@@ -17,9 +17,36 @@
         p === 'light' || p === 'dark' ? p : (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
     } catch (e) {}
     setTimeout(function () { document.documentElement.classList.remove('booting'); }, 1500);
+
+    // If one of the app's files doesn't arrive, nothing of it runs and the page would stay
+    // empty. Say so, and reload once the site answers again (three times at most).
+    var retrying = false;
+    function loadFailed(retry) {
+      var box = document.getElementById('load-failed');
+      if (!box || retrying || document.querySelector('.screen:not([hidden])')) return;
+      box.hidden = false;
+      document.documentElement.classList.remove('booting');
+      document.getElementById('load-again').onclick = function () { location.reload(); };
+      if (!retry) return;
+      retrying = true;
+      try {
+        var tries = JSON.parse(localStorage.getItem('boot:reloads') || '[]').filter(function (at) { return Date.now() - at < 300000; });
+        if (tries.length >= 3) return;
+        var timer = setInterval(function () {
+          fetch('js/app.js', { cache: 'no-store' }).then(function (res) {
+            if (!res.ok || box.hidden) return;
+            clearInterval(timer);
+            localStorage.setItem('boot:reloads', JSON.stringify(tries.concat(Date.now())));
+            location.reload();
+          }, function () {});
+        }, 4000);
+      } catch (e) {}
+    }
+    addEventListener('error', function () { loadFailed(true); });
+    setTimeout(function () { loadFailed(false); }, 20000); // still waiting for one
   </script>
   <link rel="stylesheet" href="styles.css">
-  <script type="module" src="js/app.js"></script>
+  <script type="module" src="js/app.js" onerror="loadFailed(true)"></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -27,7 +54,6 @@
     <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="4.5" width="4" height="15" rx="1.2"/><rect x="14" y="4.5" width="4" height="15" rx="1.2"/></symbol>
     <symbol id="i-next" viewBox="0 0 24 24"><path d="M5 6.2v11.6a1 1 0 0 0 1.55.83L15 12.83V17a1 1 0 0 0 2 0V7a1 1 0 0 0-2 0v4.17L6.55 5.37A1 1 0 0 0 5 6.2z"/></symbol>
     <symbol id="i-prev" viewBox="0 0 24 24"><path d="M19 6.2v11.6a1 1 0 0 1-1.55.83L9 12.83V17a1 1 0 0 1-2 0V7a1 1 0 0 1 2 0v4.17l8.45-5.8A1 1 0 0 1 19 6.2z"/></symbol>
-    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 9V5a1 1 0 0 1 1-1h4v2H6v3H4zm11-5h4a1 1 0 0 1 1 1v4h-2V6h-3V4zM4 15h2v3h3v2H5a1 1 0 0 1-1-1v-4zm14 0h2v4a1 1 0 0 1-1 1h-4v-2h3v-3z"/></symbol>
     <symbol id="i-gear" viewBox="0 0 24 24"><path d="M19.4 13a7.5 7.5 0 0 0 0-2l2-1.6a.5.5 0 0 0 .1-.6l-1.9-3.3a.5.5 0 0 0-.6-.2l-2.4 1a7.3 7.3 0 0 0-1.7-1l-.4-2.6a.5.5 0 0 0-.5-.4h-3.8a.5.5 0 0 0-.5.4l-.4 2.6a7.3 7.3 0 0 0-1.7 1l-2.4-1a.5.5 0 0 0-.6.2L2.5 8.8a.5.5 0 0 0 .1.6l2 1.6a7.5 7.5 0 0 0 0 2l-2 1.6a.5.5 0 0 0-.1.6l1.9 3.3c.1.2.4.3.6.2l2.4-1a7.3 7.3 0 0 0 1.7 1l.4 2.6c0 .2.3.4.5.4h3.8c.2 0 .5-.2.5-.4l.4-2.6a7.3 7.3 0 0 0 1.7-1l2.4 1c.2.1.5 0 .6-.2l1.9-3.3a.5.5 0 0 0-.1-.6l-2-1.6zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z"/></symbol>
     <symbol id="i-note" viewBox="0 0 24 24"><path d="M9 18.5a3 3 0 1 1-2-2.83V6.6a1 1 0 0 1 .76-.97l10-2.5A1 1 0 0 1 19 4.1v11.4a3 3 0 1 1-2-2.83V8.03l-8 2v8.47z"/></symbol>
     <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.6"/><path d="M12 1.8v2.6M12 19.6v2.6M1.8 12h2.6M19.6 12h2.6M4.8 4.8l1.8 1.8M17.4 17.4l1.8 1.8M4.8 19.2l1.8-1.8M17.4 6.6l1.8-1.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></symbol>
@@ -35,7 +61,6 @@
     <symbol id="i-gap-less" viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="2.2" rx="1.1"/><rect x="4" y="10.9" width="16" height="2.2" rx="1.1"/><rect x="4" y="14.8" width="16" height="2.2" rx="1.1"/></symbol>
     <symbol id="i-gap-more" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="2.2" rx="1.1"/><rect x="4" y="10.9" width="16" height="2.2" rx="1.1"/><rect x="4" y="18.8" width="16" height="2.2" rx="1.1"/></symbol>
     <symbol id="i-flag" viewBox="0 0 24 24"><path d="M6 3a1 1 0 0 1 1 1v.6c1.6-.7 3.4-.9 5.2-.2 1.9.7 3.4.6 5.3-.1A1 1 0 0 1 19 5.2v8.6a1 1 0 0 1-.6.9c-2.3 1-4.5 1-6.6.2-1.6-.6-3.1-.5-4.8.3V20a1 1 0 1 1-2 0V4a1 1 0 0 1 1-1z"/></symbol>
-    <symbol id="i-clock" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16zm.5-13H11v6l5.2 3.2.8-1.3-4.5-2.7V7z"/></symbol>
   </svg>
 
   <div class="backdrop" aria-hidden="true">
@@ -43,6 +68,15 @@
     <div class="art" id="art-b"></div>
     <div class="tint"></div>
   </div>
+
+  <!-- One of the app's files didn't arrive (see the script above) -->
+  <section id="load-failed" class="card-screen" hidden>
+    <div class="card center">
+      <h1>加载失败 · Couldn't load</h1>
+      <p class="muted">正在自动重试… Trying again automatically.</p>
+      <button id="load-again" class="btn primary" type="button">重新加载 · Reload</button>
+    </div>
+  </section>
 
   <!-- First run: no Spotify Client ID configured yet -->
   <section id="screen-setup" class="screen card-screen" hidden>
@@ -93,11 +127,12 @@
       <div class="meta">
         <h1 id="title" class="title"></h1>
         <p id="artist" class="artist"></p>
-        <p class="chips"><span id="sync-chip" class="chip" hidden></span><span id="simplified-chip" class="chip" data-i18n="chip.simplified" hidden></span><span class="chip demo-chip" data-i18n="demo.badge">Demo</span></p>
+        <p class="chips"><span class="chip demo-chip" data-i18n="demo.badge">Demo</span></p>
       </div>
       <div class="progress">
         <div id="seekbar" class="seekbar" role="slider" data-i18n-aria="aria.seek" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
           <div class="track"><div id="bar-fill" class="fill"></div><div id="bar-thumb" class="thumb"></div></div>
+          <div id="seek-bubble" class="seek-bubble" hidden></div>
         </div>
         <div class="times"><span id="t-pos">0:00</span><span id="t-dur">0:00</span></div>
       </div>
@@ -173,6 +208,11 @@
         </div>
       </div>
       <p class="hint" data-i18n="settings.timingHint"></p>
+      <div class="row spotify-only">
+        <span data-i18n="settings.syncNow">Lyrics off on this song?</span>
+        <button id="measure-delay" type="button" class="btn small" data-i18n="settings.measureDelay">Sync lyrics now</button>
+      </div>
+      <p class="hint spotify-only" data-i18n="settings.measureHint"></p>
       <div class="row">
         <span data-i18n="settings.align">Alignment</span>
         <div class="segmented" data-setting="align">
@@ -263,10 +303,6 @@
       <details id="debug" class="debug">
         <summary data-i18n="settings.debug">Debug info</summary>
         <pre id="debug-report" class="report"></pre>
-        <div class="menu-actions spotify-only">
-          <button id="measure-delay" type="button" class="btn" data-i18n="settings.measureDelay">Sync lyrics now</button>
-        </div>
-        <p class="hint spotify-only" data-i18n="settings.measureHint">Pauses the music for about two seconds to read the song's exact position from the player, then runs the lyrics from there.</p>
       </details>
     </form>
   </dialog>

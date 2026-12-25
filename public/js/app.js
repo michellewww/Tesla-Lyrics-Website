@@ -1,12 +1,12 @@
 import { CONFIG } from './config.js';
 import { AuthError, createAuth, redirectUriFor } from './auth.js';
 import { ApiError, AuthRequiredError, RateLimitError, createSpotify } from './spotify.js';
-import { createLyricsProvider } from './lyrics.js';
+import { clearSavedLyrics, createLyricsProvider } from './lyrics.js';
 import { createQQLyrics } from './qq.js';
 import { createNeteaseLyrics } from './netease.js';
-import { createNudger } from './nudge.js';
+import { NUDGES_KEY, createNudger } from './nudge.js';
 import { createEmptyGuard } from './empty.js';
-import { createEventLog } from './events.js';
+import { EVENTS_KEY, createEventLog } from './events.js';
 import { buildReport, reportId, sendReport } from './report.js';
 import { PlaybackSync } from './sync.js';
 import { findActiveIndex, withIntro } from './lrc.js';
@@ -29,12 +29,11 @@ const els = {
   coverPlaceholder: $('cover-placeholder'),
   title: $('title'),
   artist: $('artist'),
-  syncChip: $('sync-chip'),
-  simplifiedChip: $('simplified-chip'),
   themeBtn: $('btn-theme'),
   seekbar: $('seekbar'),
   barFill: $('bar-fill'),
   barThumb: $('bar-thumb'),
+  seekBubble: $('seek-bubble'),
   tPos: $('t-pos'),
   tDur: $('t-dur'),
   play: $('btn-play'),
@@ -66,12 +65,10 @@ const TOOLBAR_OFFSET_STEP = 250;
 const settings = loadSettings(storage);
 // Decides which of Spotify's (late, noisy) position reports to follow; see sync.js.
 const HAS_CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
-const KEY_LATE_STARTS = 'sync:report_delays'; // (the older 'sync:late_starts' held inflated values)
 const KEY_CHANGE_TIMES = 'sync:change_times';
 const KEY_PLAYER_DELAYS = 'sync:player_delays';
 const clock = new PlaybackSync({
-  lateStarts: DEMO ? [] : readTimes(KEY_LATE_STARTS),
-  onLateStart: (list) => !DEMO && storage.setItem(KEY_LATE_STARTS, JSON.stringify(list)),
+  onUnsure: () => state.nudger?.ask(), // something was done on the player: ask it to report
   changeTimes: DEMO ? [] : readTimes(KEY_CHANGE_TIMES),
   onChangeTime: (list) => !DEMO && storage.setItem(KEY_CHANGE_TIMES, JSON.stringify(list)),
 });
@@ -90,7 +87,9 @@ function readTimes(key) {
 const emptyGuard = createEmptyGuard();
 // Notable happenings, saved so they can be read back later in the Debug section.
 const events = createEventLog({ storage: DEMO ? null : storage });
-const NUDGE_OFF_MS = 12 * 60 * 60_000; // how long requests to the player stay off after one seemed to do harm
+const NUDGE_OFF_MS = 10 * 60_000; // how long requests to the player stay off after one seemed to do harm
+// Left behind by earlier versions.
+for (const key of ['sync:late_starts', 'sync:report_delays']) storage.removeItem(key);
 
 // Counters for the Debug section in settings.
 const stats = { polls: 0, failed: 0, limited: 0, lastWaitSec: 0, lastError: null, lastPb: null, lastControl: null, lastMeasure: null, empties: 0, blamed: 0 };
@@ -118,7 +117,12 @@ const state = {
   pollTimer: 0,
   pollSeq: 0,
   failures: 0,
+  heard: false, // Spotify has answered at least once
+  refused: false, // ...that this account may not use the Spotify app
   lyricsSeq: 0,
+  lyricsTimer: 0, // the next automatic try after a failed lookup
+  lyricsTries: 0,
+  scrub: null, // the seek bar being dragged: { frac, cancel }
   lastSecond: -1,
   running: false,
   artFront: null,
@@ -129,6 +133,8 @@ const state = {
 let theme;
 let t2s = null; // lazily loaded Traditional → Simplified converter (js/t2s.js)
 let t2sLoading = null;
+let t2sTimer = 0; // the next try after it failed to load
+let t2sRetryMs = 3000;
 // Full layout once the window is clearly wide (e.g. the car browser in full screen,
 // ~16:10); anything narrower (the browser beside Tesla's driving view, phones) is compact.
 // (Declared up here: boot() below runs before the rest of the module is evaluated.)
@@ -163,7 +169,8 @@ async function boot() {
         player: state.player,
         storage: null,
         onSent: () => clock.noteNudge(),
-        onAnswer: (pb, lateMs) => clock.applyAnswer(pb, lateMs),
+        onAnswer: useAnswer,
+        onDisturbed: () => clock.noteDisturbance(),
         onUnreachable: (why) => events.add(`can't reach the player (${why}): requests off 5 min`),
         onInactive: (summary) => events.add(`player inactive (${summary}): nothing sent`),
       });
@@ -195,8 +202,8 @@ async function boot() {
     if (await state.auth.handleRedirect(location.href)) history.replaceState(null, '', redirectUri);
   } catch (e) {
     history.replaceState(null, '', redirectUri);
-    showLogin(authMessage(e));
-    return;
+    // An old address opened again (from the history, say) is no reason to log in again.
+    if (!state.auth.isLoggedIn()) return showLogin(authMessage(e));
   }
 
   if (!state.auth.isLoggedIn()) {
@@ -209,10 +216,12 @@ async function boot() {
     player: state.player,
     storage,
     onSent: () => clock.noteNudge(),
-    onAnswer: (pb, lateMs) => clock.applyAnswer(pb, lateMs),
+    onAnswer: useAnswer,
+    onDisturbed: () => clock.noteDisturbance(),
     onUnreachable: (why) => events.add(`can't reach the player (${why}): requests off 5 min`),
     onInactive: (summary) => events.add(`player inactive (${summary}): nothing sent`),
   });
+  clock.playerDelay = state.nudger.usualLateMs(); // as measured on earlier drives
   // Other lyric sources, in order: QQ Music (your own relay, if set), then NetEase.
   const others = [
     CONFIG.lyricsRelay && createQQLyrics({ relay: CONFIG.lyricsRelay }),
@@ -242,6 +251,12 @@ async function boot() {
     .catch(() => {});
 }
 
+/** The player answered a request to report: that times this song, and adds to what is usual. */
+function useAnswer(pb, lateMs) {
+  clock.applyAnswer(pb, lateMs);
+  clock.playerDelay = state.nudger.usualLateMs();
+}
+
 function authMessage(e) {
   if (e instanceof AuthError) {
     if (e.code === 'access_denied') return t('err.loginCancelled');
@@ -252,6 +267,7 @@ function authMessage(e) {
 }
 
 function showScreen(name) {
+  $('load-failed').hidden = true; // (see index.html)
   els.setup.hidden = name !== 'setup';
   els.login.hidden = name !== 'login';
   els.player.hidden = name !== 'player';
@@ -259,6 +275,7 @@ function showScreen(name) {
 
 function showLogin(message) {
   stopPolling();
+  if (els.menu.open) els.menu.close(); // it would lie on top of the login
   state.loginMessage = message || null;
   const err = $('login-error');
   err.hidden = !message;
@@ -374,11 +391,17 @@ async function poll() {
     stats.lastPb = pb;
     state.failures = 0;
     setConnection(true);
+    const first = !state.heard;
+    state.heard = true; // Spotify has answered: "Nothing playing" can be believed
+    state.refused = false;
     applyPlayback(pb);
+    if (first) renderTrackText();
     delay = nextDelay();
   } catch (e) {
     if (seq !== state.pollSeq) return;
-    if (e instanceof AuthRequiredError) {
+    // Spotify sometimes refuses a good login for a moment. Only ask for a new one when it is
+    // really gone, or when this goes on.
+    if (e instanceof AuthRequiredError && (!state.auth?.isLoggedIn() || state.failures >= 5)) {
       showLogin(t('err.sessionEnded'));
       return;
     }
@@ -393,9 +416,16 @@ async function poll() {
       events.add(`poll failed: ${stats.lastError}`);
     }
     state.failures++;
-    setConnection(false);
+    // The account isn't on the list of the Spotify app this site uses. Waiting won't help,
+    // so say so; keep asking now and then, in case it gets added.
+    state.refused = e instanceof ApiError && e.status === 403 && !state.track;
+    setConnection(state.refused, { busy: e instanceof RateLimitError });
+    if (state.refused) {
+      renderStatus();
+      renderTrackText();
+    }
     // Back off, but not for long: while waiting the app can't see a song change.
-    delay = e instanceof RateLimitError ? e.retryAfterSec * 1000 : Math.min(8000, 1000 * 2 ** (state.failures - 1));
+    delay = e instanceof RateLimitError ? e.retryAfterSec * 1000 : state.refused ? 15_000 : Math.min(8000, 1000 * 2 ** (state.failures - 1));
   }
   state.pollTimer = setTimeout(poll, delay);
 }
@@ -405,8 +435,10 @@ function nextDelay() {
   if (document.hidden) return pollMs.hidden;
   if (!state.track) return pollMs.idle;
   if (!state.isPlaying) return pollMs.paused;
-  // Poll just after the song should end so the next song's lyrics show up promptly.
-  return Math.max(500, Math.min(pollMs.playing, clock.remaining() + 400));
+  // Poll just after the song should end so the next song's lyrics show up promptly. (Once:
+  // from then on at the usual pace, or Spotify turns the app away.)
+  const left = clock.remaining();
+  return left > 0 ? Math.max(500, Math.min(pollMs.playing, left + 400)) : pollMs.playing;
 }
 
 function pollSoon(ms = 500) {
@@ -414,11 +446,13 @@ function pollSoon(ms = 500) {
   state.pollTimer = setTimeout(poll, ms);
 }
 
-function setConnection(ok) {
+function setConnection(ok, { busy = false } = {}) {
+  const text = busy ? 'conn.busy' : 'conn.reconnecting';
+  els.conn.dataset.i18n = text; // (so it changes with the language)
+  els.conn.textContent = t(text);
   // Only complain after a couple of failures; a single blip isn't worth a banner.
-  els.conn.hidden = ok || state.failures < 2;
+  els.conn.hidden = ok || (!busy && state.failures < 2);
 }
-
 
 function applyPlayback(pb) {
   // Spotify says nothing is playing, but a song is on screen: don't believe it while the
@@ -438,11 +472,11 @@ function applyPlayback(pb) {
       // It began right after we asked the player to report: stop asking for a while.
       if (verdict.blamed) {
         stats.blamed++;
-        // If Spotify said why (it can't reach the player), requests are already off for
-        // half an hour. With no explanation, stay off much longer.
+        // (If Spotify said why — it can't reach the player — they are off already.) Not for
+        // long: it may be chance, and the song stays on the screen in any case.
         if (!state.nudger?.suspendedFor()) {
           state.nudger?.suspend(NUDGE_OFF_MS);
-          events.add('...right after a request to the player: requests off 12 h');
+          events.add('...right after a request to the player: requests off 10 min');
         }
       }
     }
@@ -453,6 +487,7 @@ function applyPlayback(pb) {
     emptyGuard.ok();
   }
   if (pb.via) events.add('first endpoint empty, second had the song');
+  const wasType = state.type;
   state.active = pb.active;
   state.type = pb.type;
   state.isPlaying = pb.isPlaying;
@@ -460,6 +495,7 @@ function applyPlayback(pb) {
   const track = pb.track;
   const changed = (track?.id ?? null) !== (state.track?.id ?? null);
   if (changed) setTrack(track);
+  else if (!track && pb.type !== wasType) renderTrackText(); // "Not playing" ↔ "Advertisement"
 
   if (track) {
     clock.report({
@@ -470,8 +506,11 @@ function applyPlayback(pb) {
       isPlaying: pb.isPlaying,
       durationMs: track.durationMs,
     });
-    // Experiment (nudge.js): ask the player to report afresh after each song change.
-    if (changed && pb.isPlaying) state.nudger?.trackStarted(track, { changeMs: clock.start?.changeMs ?? null, addedMs: clock.offset });
+    // Right after a tap on play or pause Spotify still describes the moment before; the
+    // clock knows better.
+    state.isPlaying = clock.playing;
+    // Ask the player to report afresh after each song change, and time its answers (nudge.js).
+    if (changed) state.nudger?.trackStarted(track, { changeMs: clock.start?.changeMs ?? null, addedMs: clock.offset, reply: pb });
     else state.nudger?.report(pb);
   } else {
     clock.stop();
@@ -484,6 +523,7 @@ function applyPlayback(pb) {
 
 function setTrack(track) {
   events.add(track ? `song: ${track.name.slice(0, 26)}` : 'no song');
+  endScrub();
   state.track = track;
   state.lastSecond = -1;
   renderTrackText();
@@ -510,13 +550,15 @@ function setTrack(track) {
 
 function renderTrackText() {
   const track = state.track;
-  const convert = track && wantsSimplified(trackTexts(track));
-  if (convert && !t2s) loadT2S().then(() => state.track === track && renderTrackText());
+  // (With the lyrics, once they are in: they tell a Japanese song with a kanji-only title.)
+  const convert = track && wantsSimplified([...trackTexts(track), ...(state.lyricsRaw?.lines || []).map((l) => l.text)]);
+  if (convert && !t2s) loadT2S().then((m) => m && state.track === track && renderTrackText());
   const show = (text) => (convert && t2s ? t2s.toSimplified(text) : text);
   const name = track ? show(track.name) : '';
   const artists = track ? track.artists.map(show) : [];
 
-  els.title.textContent = track ? name : state.type === 'ad' ? t('player.ad') : t('player.notPlaying');
+  // (Blank until Spotify has answered: it isn't known yet whether something is playing.)
+  els.title.textContent = track ? name : state.type === 'ad' ? t('player.ad') : state.heard ? t('player.notPlaying') : '';
   els.artist.textContent = artists.join(', ');
   const lang = track ? guessLang([track.name, ...track.artists]) : '';
   for (const el of [els.title, els.artist]) {
@@ -534,6 +576,11 @@ function loadT2S() {
     .catch((e) => {
       console.warn('Chinese converter failed to load', e);
       t2sLoading = null;
+      // Weak signal, most likely. Try again in a while, less and less often, and convert
+      // what is on the screen once it arrives.
+      clearTimeout(t2sTimer);
+      t2sTimer = setTimeout(() => loadT2S().then((m) => m && refreshLyricsPresentation()), t2sRetryMs);
+      t2sRetryMs = Math.min(60_000, t2sRetryMs * 2);
       return null;
     });
   return t2sLoading;
@@ -561,7 +608,7 @@ async function presentLyrics(raw, track) {
   if (!mod) return raw;
   const converted = mod.simplifyLines(lines);
   const changed = converted.some((l, i) => l.text !== lines[i].text || l.translation !== lines[i].translation);
-  return changed ? { ...raw, lines: converted, simplified: true } : raw;
+  return changed ? { ...raw, lines: converted } : raw;
 }
 
 /** Re-apply (or undo) the conversion after the setting changes. */
@@ -614,25 +661,59 @@ function updateThemeChrome() {
   syncPanel();
 }
 
-async function loadLyrics(track) {
+// When a lookup failed, or an error cut it short, it is repeated while the song plays, so
+// nobody has to tap "Try again" at the wheel.
+const LYRICS_RETRY_MS = [5000, 10_000, 20_000, 40_000]; // then every 40 s
+const LYRICS_RANK = { none: 0, plain: 1, instrumental: 2, synced: 3 };
+const lyricsRank = (result) => LYRICS_RANK[result?.status] ?? -1;
+
+function lookAgainLater(track, maxTries) {
+  if (state.lyricsTries >= maxTries) return;
+  const wait = LYRICS_RETRY_MS[Math.min(state.lyricsTries, LYRICS_RETRY_MS.length - 1)];
+  state.lyricsTries++;
+  state.lyricsTimer = setTimeout(() => lookAgain(track), wait);
+}
+
+function noMoreTries() {
+  clearTimeout(state.lyricsTimer);
+  state.lyricsTimer = 0;
+}
+
+function lookAgain(track) {
+  if (!track || state.track !== track) return;
+  state.lyricsProvider.forget?.(track.id); // a cut-short result is otherwise kept for a while
+  loadLyrics(track, { again: true });
+}
+
+/** Look up a song's lyrics and show them. `again`: a repeat in the background. */
+async function loadLyrics(track, { again = false } = {}) {
+  noMoreTries();
   const seq = ++state.lyricsSeq;
-  if (!track || track.isEpisode) {
+  if (!again) {
+    state.lyricsTries = 0;
     state.lyricsRaw = null;
-    return setLyrics({ status: track ? 'episode' : 'idle', lines: [] });
+    const idle = !track ? 'idle' : track.isEpisode ? 'episode' : null;
+    setLyrics({ status: idle || 'loading', lines: [] });
+    if (idle) return;
   }
-  state.lyricsRaw = null;
-  setLyrics({ status: 'loading', lines: [] });
   try {
     const result = await state.lyricsProvider.get(track, {
       // Spotify shows names in the browser's language. The lyric sources may file the song
-      // under the other one, so its names are also asked for in English (when shown in
-      // Chinese/Japanese/Korean) or in Chinese (when shown in Latin letters).
-      alternates: state.player.namesIn
-        ? () => state.player.namesIn(track.id, HAS_CJK.test([track.name, ...track.artists, track.album].join(' ')) ? 'en' : 'zh-TW')
-        : undefined,
+      // under the other one, so its names are also asked for in English (when the artist is
+      // shown in Chinese/Japanese/Korean) or in Chinese (when shown in Latin letters: "JJ Lin").
+      alternates:
+        state.player.namesIn && !track.isLocal
+          ? () => state.player.namesIn(track.id, HAS_CJK.test(track.artists?.[0] || track.name) ? 'en' : 'zh-TW')
+          : undefined,
+      wanted: () => state.track?.id === track.id,
+      onBetter: (better) => showBetter(better, track),
     });
     const shown = await presentLyrics(result, track);
     if (seq !== state.lyricsSeq) return;
+    // An error on the way may have hidden better lyrics than these.
+    if (result.incomplete && lyricsRank(result) < LYRICS_RANK.instrumental) lookAgainLater(track, 4);
+    // A repeat only replaces what is on the screen with something better.
+    if (again && lyricsRank(result) <= lyricsRank(state.lyricsRaw)) return renderStatus();
     state.lyricsRaw = result;
     setLyrics(shown);
     // Lyrics from a different-length version of the song: say so, since their timing is
@@ -642,8 +723,25 @@ async function loadLyrics(track) {
     if (state.lyricsRaw.lines?.length) renderTrackText();
   } catch (e) {
     console.warn('Lyrics lookup failed', e);
-    if (seq === state.lyricsSeq) setLyrics({ status: 'error', lines: [] });
+    if (seq !== state.lyricsSeq) return;
+    lookAgainLater(track, 10);
+    if (again) renderStatus();
+    else setLyrics({ status: 'error', lines: [] });
   }
+}
+
+/**
+ * Better lyrics turned up while others are showing: a copy that times every word, or the
+ * right words after all. Change over without losing the place — unless someone is reading
+ * elsewhere in them, in which case they are only used from the next play on.
+ */
+async function showBetter(result, track) {
+  const shown = await presentLyrics(result, track);
+  if (state.track?.id !== track.id || state.followPausedUntil) return;
+  noMoreTries();
+  state.lyricsRaw = result;
+  setLyrics(shown);
+  renderTrackText();
 }
 
 function setLyrics(result) {
@@ -657,8 +755,9 @@ function setLyrics(result) {
   els.recenter.hidden = true;
   renderLyrics();
   renderStatus();
-  renderChip();
   els.lyrics.scrollTop = 0;
+  // Straight to the current line, rather than scrolling there from the top.
+  if (result.status === 'synced' && state.track) setActive(findActiveIndex(state.lines, clock.position() + settings.offsetMs), { smooth: false });
 }
 
 function renderLyrics() {
@@ -726,8 +825,14 @@ function renderStatus() {
   let retry = false;
   const s = state.lyrics.status;
 
+  const connecting = !state.track && !state.heard && !state.refused;
   if (!state.track) {
-    if (state.type === 'ad') {
+    if (connecting) {
+      title = t('status.connecting');
+    } else if (state.refused) {
+      title = t('status.refused');
+      text = t('status.refusedText');
+    } else if (state.type === 'ad') {
       title = t('player.ad');
       text = t('status.adText');
     } else {
@@ -741,8 +846,10 @@ function renderStatus() {
   } else if (s === 'loading') {
     title = t('status.loading');
   } else if (s === 'none') {
+    // Part of the search failed: it may still turn up, and is looked for again.
     title = t('status.none');
-    text = t('status.noneText');
+    text = t(state.lyricsTimer ? 'status.noneYet' : 'status.noneText');
+    retry = Boolean(state.lyrics.incomplete);
   } else if (s === 'instrumental') {
     title = t('status.instrumental');
     text = t('status.instrumentalText');
@@ -753,17 +860,11 @@ function renderStatus() {
   }
 
   els.status.hidden = !title;
-  els.status.classList.toggle('loading', s === 'loading' && Boolean(state.track));
+  els.status.classList.toggle('loading', connecting || (s === 'loading' && Boolean(state.track)));
   els.statusTitle.textContent = title;
   els.statusText.textContent = text;
   els.statusText.hidden = !text;
   els.statusRetry.hidden = !retry;
-}
-
-function renderChip() {
-  // The labels under the title ("Line-synced", "Shown in Simplified") are no longer shown.
-  els.syncChip.hidden = true;
-  if (els.simplifiedChip) els.simplifiedChip.hidden = true;
 }
 
 function renderPlayState() {
@@ -777,7 +878,6 @@ function renderPlayState() {
 function renderAllText() {
   renderTrackText();
   renderStatus();
-  renderChip();
   renderPlayState();
   renderSyncLabel();
   updateThemeChrome();
@@ -794,18 +894,22 @@ function frame() {
 
   const pos = clock.position();
   const dur = state.track.durationMs || 1;
-  const frac = Math.min(1, pos / dur);
+  // The bar shows the song's position, or the finger's while it is being dragged.
+  const barMs = state.scrub && !state.scrub.cancel ? state.scrub.frac * dur : pos;
+  const frac = Math.min(1, barMs / dur);
   els.barFill.style.transform = `scaleX(${frac})`;
   els.barThumb.style.transform = `translateX(${frac * 100}%)`;
-  const sec = Math.floor(pos / 1000);
+  const sec = Math.floor(barMs / 1000);
   if (sec !== state.lastSecond) {
     state.lastSecond = sec;
-    els.tPos.textContent = formatTime(pos);
+    els.tPos.textContent = formatTime(barMs);
     els.seekbar.setAttribute('aria-valuenow', String(Math.round(frac * 100)));
+    els.seekbar.setAttribute('aria-valuetext', formatTime(barMs));
   }
 
   if (state.lyrics.status !== 'synced') return;
-  if (state.followPausedUntil && performance.now() >= state.followPausedUntil) resumeFollow();
+  // (While paused nothing moves on, so whoever is reading elsewhere is left in peace.)
+  if (state.followPausedUntil && state.isPlaying && performance.now() >= state.followPausedUntil) resumeFollow();
 
   const tNow = pos + settings.offsetMs;
   const idx = findActiveIndex(state.lines, tNow);
@@ -855,7 +959,7 @@ function updateGap(idx, tNow, dur) {
   }
 }
 
-function setActive(idx) {
+function setActive(idx, { smooth = true } = {}) {
   state.activeIndex = idx;
   state.gapStep = -1;
   state.lineEls.forEach((el, i) => {
@@ -867,7 +971,7 @@ function setActive(idx) {
     if (i !== idx) delete el.dataset.step;
   });
   state.activeEl = state.lineEls[idx] || null;
-  if (!state.followPausedUntil) scrollToActive(true);
+  if (!state.followPausedUntil) scrollToActive(smooth);
 }
 
 function scrollToActive(smooth) {
@@ -909,45 +1013,61 @@ async function firstTimed(sources, track, opts) {
 
 // ---------- controls ----------
 
-async function control(action, optimistic, confirmAfterMs = 600) {
-  // A poll already in flight would report the state from before this action and
-  // briefly undo the optimistic update, so discard its result.
+/**
+ * Send the player a command. `show` displays its effect at once, before Spotify confirms
+ * it, and may return a function that takes that back: it is called when the command fails,
+ * because then nothing changed on the player and the music goes on as before.
+ */
+async function control(action, show, confirmAfterMs = 600) {
+  // A poll in flight, or about to start, would report the state from before this action
+  // and briefly undo what is shown, so drop it. Polling goes on after the action.
   state.pollSeq++;
-  optimistic?.();
+  clearTimeout(state.pollTimer);
+  state.nudger?.expectReport();
+  const takeBack = show?.();
   renderPlayState();
   try {
     await action();
     stats.lastControl = { at: Date.now(), ok: true };
   } catch (e) {
+    takeBack?.();
+    renderPlayState();
     stats.lastControl = { at: Date.now(), ok: false, msg: `${e?.status ?? ''} ${e?.message || e}`.trim().slice(0, 70) };
     events.add(`control failed: ${stats.lastControl.msg}`);
     reportControlError(e);
+  } finally {
+    state.nudger?.expectReport();
+    pollSoon(confirmAfterMs);
   }
-  pollSoon(confirmAfterMs);
 }
 
 function reportControlError(e) {
   console.warn('Control failed', e);
-  if (e instanceof AuthRequiredError) return showLogin(t('err.sessionEnded'));
+  if (e instanceof AuthRequiredError && !state.auth?.isLoggedIn()) return showLogin(t('err.sessionEnded'));
   if (e instanceof RateLimitError) return toast(t('toast.busy'));
-  if (e instanceof ApiError && e.status === 403) return toast(t('toast.premium'));
-  if (e instanceof ApiError && e.status === 404) return toast(t('toast.noDevice'));
+  if (e instanceof ApiError && e.status === 403) {
+    // Usually something that can't be done just now (no previous song, already paused).
+    return toast(t(/premium/i.test(`${e.reason} ${e.message}`) ? 'toast.premium' : 'toast.notAccepted'));
+  }
+  // "Not found": with a song on the screen the player is there, Spotify just can't reach it.
+  if (e instanceof ApiError && e.status === 404) return toast(t(state.track ? 'toast.cantReach' : 'toast.noDevice'), 5000);
   toast(t('toast.unreachable'));
 }
 
 function togglePlay() {
   if (!state.player) return;
-  if (state.isPlaying) {
-    control(() => state.player.pause(), () => {
-      state.isPlaying = false;
-      clock.setPlaying(false);
-    });
-  } else {
-    control(() => state.player.play(), () => {
-      state.isPlaying = true;
-      clock.setPlaying(true);
-    });
-  }
+  const playing = !state.isPlaying;
+  control(
+    () => (playing ? state.player.play() : state.player.pause()),
+    () => {
+      state.isPlaying = playing;
+      const undo = clock.setPlaying(playing);
+      return () => {
+        state.isPlaying = !playing;
+        undo();
+      };
+    },
+  );
 }
 
 function seekTo(ms) {
@@ -956,16 +1076,40 @@ function seekTo(ms) {
   state.followPausedUntil = 0;
   els.recenter.hidden = true;
   // The tapped line is shown at once and held until Spotify confirms it (see sync.js).
-  let pending;
   control(
-    () =>
-      state.player.seek(target).catch((e) => {
-        clock.cancelSeek(pending); // only this seek: a newer tap keeps its own hold
-        throw e;
-      }),
-    () => (pending = clock.seek(target)),
+    () => state.player.seek(target),
+    () => {
+      const pending = clock.seek(target);
+      return () => clock.cancelSeek(pending); // only this seek: a newer tap keeps its own hold
+    },
     900,
   );
+}
+
+// The part of the lyrics where lines are clear enough to be tapped (see the fade in styles.css).
+const TAP_BAND = [0.08, 0.88];
+
+// ---------- dragging the seek bar ----------
+
+// Letting go this far above or below the bar cancels, so a mistaken touch needn't move the song.
+const SCRUB_CANCEL_PX = 70;
+
+function scrubTo(e) {
+  const r = els.seekbar.getBoundingClientRect();
+  const frac = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+  const cancel = e.clientY < r.top - SCRUB_CANCEL_PX || e.clientY > r.bottom + SCRUB_CANCEL_PX;
+  state.scrub = { frac, cancel };
+  els.seekbar.classList.toggle('dragging', !cancel);
+  els.seekBubble.hidden = cancel;
+  els.seekBubble.textContent = formatTime(frac * state.track.durationMs);
+  // Keep the bubble inside the bar's ends.
+  els.seekBubble.style.left = `clamp(34px, ${frac * 100}%, calc(100% - 34px))`;
+}
+
+function endScrub() {
+  state.scrub = null;
+  els.seekbar.classList.remove('dragging');
+  els.seekBubble.hidden = true;
 }
 
 function skip(dir) {
@@ -977,6 +1121,10 @@ function skip(dir) {
 }
 
 function toast(message, durationMs = 2600) {
+  // The settings sheet lies above everything else in the page, so with it open the message
+  // has to be inside it to be seen.
+  const home = els.menu.open ? els.menu : document.body;
+  if (els.toast.parentNode !== home) home.append(els.toast);
   els.toast.textContent = message;
   els.toast.hidden = false;
   els.toast.classList.remove('show');
@@ -985,7 +1133,7 @@ function toast(message, durationMs = 2600) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     els.toast.classList.remove('show');
-    setTimeout(() => (els.toast.hidden = true), 300);
+    toastTimer = setTimeout(() => (els.toast.hidden = true), 300);
   }, durationMs);
 }
 
@@ -1010,18 +1158,31 @@ function bindUi() {
   els.lyrics.addEventListener('click', (e) => {
     const el = e.target.closest('.line[data-i]');
     if (!el || state.lyrics.status !== 'synced') return;
+    // Lines fade out towards the seek bar and the buttons. A finger that lands there was
+    // meant for those, not for a line that can hardly be seen.
+    const box = els.lyrics.getBoundingClientRect();
+    const y = (e.clientY - box.top) / box.height;
+    if (y < TAP_BAND[0] || y > TAP_BAND[1]) return;
     const line = state.lines[Number(el.dataset.i)];
     if (line) seekTo(line.time - settings.offsetMs + 10);
   });
   // Let the user scroll freely; auto-follow resumes after a few seconds.
   for (const type of ['wheel', 'touchmove']) els.lyrics.addEventListener(type, pauseFollow, { passive: true });
 
-  // Seek bar.
-  els.seekbar.addEventListener('click', (e) => {
-    if (!state.track) return;
-    const r = els.seekbar.getBoundingClientRect();
-    seekTo(((e.clientX - r.left) / r.width) * state.track.durationMs);
+  // Seek bar: tap to jump there, or drag along it and let go.
+  els.seekbar.addEventListener('pointerdown', (e) => {
+    if (!state.track || e.button > 0) return;
+    els.seekbar.setPointerCapture?.(e.pointerId);
+    scrubTo(e);
   });
+  els.seekbar.addEventListener('pointermove', (e) => state.scrub && scrubTo(e));
+  els.seekbar.addEventListener('pointerup', () => {
+    const scrub = state.scrub;
+    if (!scrub) return;
+    endScrub();
+    if (!scrub.cancel) seekTo(scrub.frac * state.track.durationMs);
+  });
+  els.seekbar.addEventListener('pointercancel', endScrub);
   els.seekbar.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
       e.preventDefault();
@@ -1056,7 +1217,10 @@ function bindUi() {
     reportBtn.hidden = !CONFIG.reportTopic || DEMO;
     reportBtn.addEventListener('click', reportProblem);
   }
-  $('measure-delay')?.addEventListener('click', syncNow);
+  $('measure-delay')?.addEventListener('click', () => {
+    els.menu.close(); // so the lyrics can be seen falling into place
+    syncNow();
+  });
   // Debug readout: refreshed every second while it is open.
   let debugTimer = null;
   $('debug')?.addEventListener('toggle', (e) => {
@@ -1069,6 +1233,7 @@ function bindUi() {
   els.menu.addEventListener('click', (e) => {
     if (e.target === els.menu) els.menu.close(); // tap outside the sheet
   });
+  els.menu.addEventListener('close', () => document.body.append(els.toast));
   els.fontRange.addEventListener('input', () => updateSetting('fontScale', Number(els.fontRange.value) / 100));
   els.gapRange?.addEventListener('input', () => updateSetting('lineGap', Number(els.gapRange.value) / 100));
   for (const b of document.querySelectorAll('[data-gap-step]')) {
@@ -1100,18 +1265,27 @@ function bindUi() {
   for (const input of document.querySelectorAll('[data-setting-bool]')) {
     input.addEventListener('change', () => updateSetting(input.dataset.settingBool, input.checked));
   }
-  $('menu-logout').addEventListener('click', () => {
+  // What was played stays behind in the logs and the saved lyrics: take it along, so the
+  // next person's problem report doesn't mention it.
+  const signOut = () => {
+    state.running = false;
     state.auth?.logout();
+    clearSavedLyrics(storage);
+    for (const key of [EVENTS_KEY, NUDGES_KEY]) storage.removeItem(key);
+  };
+  $('menu-logout').addEventListener('click', () => {
+    signOut();
     location.reload();
   });
   $('menu-exit-demo').addEventListener('click', () => location.assign(location.pathname));
-  const changeClient = () => {
-    storage.removeItem(KEY_CLIENT_ID);
-    state.auth?.logout();
-    location.assign(location.pathname);
-  };
-  $('menu-client').addEventListener('click', changeClient);
-  $('change-client').addEventListener('click', changeClient);
+  // The Client ID is 32 characters to type again, so a stray tap mustn't remove it.
+  for (const id of ['menu-client', 'change-client']) {
+    confirmTwice($(id), () => t('settings.changeClientSure'), () => {
+      signOut();
+      storage.removeItem(KEY_CLIENT_ID);
+      location.assign(location.pathname);
+    });
+  }
 
   // Login + setup.
   $('login').addEventListener('click', () => state.auth?.login().catch((e) => showLogin(authMessage(e))));
@@ -1139,22 +1313,44 @@ function bindUi() {
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && state.running) pollSoon(0);
   });
+  // Back online: catch up at once instead of waiting for the next try.
+  window.addEventListener('online', () => {
+    if (!state.running) return;
+    pollSoon(0);
+    if (state.lyrics.status === 'error') lookAgain(state.track);
+  });
   window.addEventListener('resize', () => scrollToActive(false));
 
   // Keyboard shortcuts (handy on a laptop).
   document.addEventListener('keydown', (e) => {
     if (els.player.hidden || els.menu.open || e.target.closest('input, textarea')) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return; // the browser's own: back, zoom…
     const onSlider = e.target.closest('[role="slider"]');
     if (e.key === ' ') {
       if (e.target.closest('button, [role="slider"]')) return; // the focused control handles Space
       e.preventDefault();
       togglePlay();
-    } else if (e.key === 'ArrowRight' && !onSlider) skip(1);
-    else if (e.key === 'ArrowLeft' && !onSlider) skip(-1);
+    } else if (e.key === 'ArrowRight' && !onSlider) e.repeat || skip(1);
+    else if (e.key === 'ArrowLeft' && !onSlider) e.repeat || skip(-1);
     else if (e.key === '+' || e.key === '=') changeFont(0.1);
     else if (e.key === '-') changeFont(-0.1);
     else if (e.key === ']') changeOffset(100);
     else if (e.key === '[') changeOffset(-100);
+  });
+}
+
+/** `action` runs on a second tap; the first one makes the button ask for it, for a few seconds. */
+function confirmTwice(button, question, action) {
+  let timer = 0;
+  let label = '';
+  button.addEventListener('click', () => {
+    if (timer) return action();
+    label = button.textContent;
+    button.textContent = question();
+    timer = setTimeout(() => {
+      timer = 0;
+      button.textContent = label;
+    }, 4000);
   });
 }
 
@@ -1199,6 +1395,7 @@ async function syncNow() {
     await state.player.play();
     paused = false;
     clock.anchor(pb.progressMs, (resumeSent + performance.now()) / 2);
+    state.nudger?.expectReport();
     state.isPlaying = true;
     const list = [...readTimes(KEY_PLAYER_DELAYS), measured].filter((v) => Number.isFinite(v)).slice(-5);
     storage.setItem(KEY_PLAYER_DELAYS, JSON.stringify(list));
@@ -1268,10 +1465,10 @@ function debugLines({ songs = 3, eventCount = 6 } = {}) {
     `Song ${d.startedByPlayer ? 'started on player' : 'first seen/started here'} · change ${sec(d.changeMs)} · moves ${d.steps.length ? d.steps.map((x) => `${sec(x.deltaMs, true)}@${clockTime(x.atMs)}${x.kept ? '(kept)' : ''}${x.lateMs != null ? `(report ${sec(x.lateMs)} late)` : ''}`).join(' ') : 'none'}`,
     `Sync button found Spotify behind by [${list(readTimes(KEY_PLAYER_DELAYS))}]${stats.lastMeasure?.error ? ` failed: ${stats.lastMeasure.error}` : ''} · usual change ${sec(d.usualChangeMs)} [${list(d.changeTimes)}]`,
     `Polls ${stats.polls} ok / ${stats.failed} failed / ${stats.limited} limited${stats.lastError ? ` (${stats.lastError})` : ''} · empty ${stats.empties}${stats.blamed ? ` (${stats.blamed} right after a request)` : ''}${emptyGuard.holding() ? ' · KEEPING SONG' : ''} · control ${control}`,
-    state.nudger?.suspendedFor() ? `Requests to the player are OFF for ${state.nudger.suspendedFor()} more min: playback vanished right after one` : null,
+    state.nudger?.suspendedFor() ? `Requests to the player are OFF for ${state.nudger.suspendedFor()} more min: one was refused, or playback vanished after one` : null,
     n ? `Nudge songs ${n.sent} · answered ${n.answered} · timed ${n.timed} · reports were late by [${list(n.lateMs)}]${n.failed ? ` · failed ${n.failed} (${n.lastError})` : ''}` : 'Nudge off',
     // Shown only when the car's browser isn't recognised, so the detection can be fixed.
-    isTeslaBrowser() ? null : `UA ${navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 110)} · touch ${navigator.maxTouchPoints ?? '?'} · ${screen.width}x${screen.height}`,
+    isTeslaBrowser() ? null : `UA ${navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 110)} · touch ${navigator.maxTouchPoints ?? '?'} · window ${innerWidth}x${innerHeight} of ${screen.width}x${screen.height}`,
   ];
   if (n?.songs.length) {
     lines.push('Songs: change · added at start · answer: Spotify moved, report was late by');
@@ -1331,6 +1528,7 @@ async function checkConnection() {
     if (e instanceof AuthRequiredError) return showLogin(t('err.sessionEnded'));
     box.replaceChildren(para(t('conn.error', { msg: e.message })));
   }
+  box.scrollIntoView({ block: 'nearest' }); // the answer appears below the button, often off the screen
 }
 
 function formatTime(ms) {

@@ -272,3 +272,57 @@ test('an unsure match from the other source gives way to LRCLIB timed lyrics of 
   const none = createLyricsProvider({ fetchFn: fakeFetch(() => jsonResponse(404, {})), storage: memoryStorage(), backupFirst: 'cjk', backup: unsure });
   assert.equal((await none.get({ ...cnTrack, id: 'w2' })).lines[0].text, '凭什么要失望');
 });
+
+test('NetEase: a singer credited in both scripts is found', async () => {
+  const r = await ne(neRelay({ list: [neItem({ artist: ['JJ Lin林俊杰'], album: '别的' })] })).find(TRACK, { fold: t2s });
+  assert.ok(r && !r.unsure);
+});
+
+test('NetEase: a live song gets its live lyrics; the studio ones only with a warning', async () => {
+  const live = { ...TRACK, name: `${TRACK.name} - Live` };
+  const studio = neItem({ id: 1, lyric_id: 1 });
+  const concert = neItem({ id: 2, lyric_id: 2, name: 'Gunfire Song (Live)' });
+  const both = neRelay({ list: [studio, concert] });
+  const r = await ne(both).find(live, { fold: t2s });
+  assert.equal(new URL(both.calls[1].url).searchParams.get('id'), '2');
+  assert.ok(!r.approximate);
+  assert.equal((await ne(neRelay({ list: [studio] })).find(live, { fold: t2s })).approximate, true);
+  assert.equal(await ne(neRelay({ list: [concert] })).find(TRACK, { fold: t2s }), null); // and never live for studio
+});
+
+test('NetEase: an English song is not given a Chinese singer\'s song of the same title', async () => {
+  const track = { id: 'h', name: 'Gunfire Song', artists: ['Some Band'], album: 'Album', durationMs: TRACK.durationMs };
+  const list = [neItem({ album: 'Elsewhere', artist: ['王某某'] })];
+  assert.equal(await ne(neRelay({ list })).find(track, { sameNames: true }), null);
+});
+
+/** A clock that only moves while something waits. */
+function fakeTime() {
+  let t = 0;
+  return { now: () => t, wait: async (ms) => void (t += ms) };
+}
+
+test('NetEase: no more than five requests in eleven seconds, however fast songs are skipped', async () => {
+  const time = fakeTime();
+  const at = [];
+  const relay = neRelay();
+  const provider = createNeteaseLyrics({ api: 'https://relay.test/api.php', fetchFn: (...a) => (at.push(time.now()), relay(...a)), ...time });
+  for (let i = 0; i < 6; i++) assert.ok(await provider.find(TRACK, { fold: t2s }));
+  assert.equal(at.length, 12);
+  for (let i = 5; i < at.length; i++) assert.ok(at[i] - at[i - 5] >= 11_000, `request ${i}`);
+});
+
+test('NetEase: turned away, it waits and asks once more; a skipped song is not asked for', async () => {
+  const time = fakeTime();
+  const relay = neRelay();
+  let n = 0;
+  const fetchFn = async (...a) => {
+    if (n++ === 0) throw new TypeError('Failed to fetch'); // how a browser sees the relay's refusal
+    return relay(...a);
+  };
+  const provider = createNeteaseLyrics({ api: 'https://relay.test/api.php', fetchFn, ...time });
+  assert.ok(await provider.find(TRACK, { fold: t2s }));
+  assert.equal(time.now(), 11_000);
+  await assert.rejects(provider.find(TRACK, { wanted: () => false }), /skipped/);
+  assert.equal(relay.calls.length, 2);
+});

@@ -19,10 +19,12 @@ no server and no client secret.
 
   Every LRCLIB result must have the same song name, the same artist and (for the title-only search) a length within
   2 s — a near miss is not shown, since NetEase can still have the song. Synced lyrics are preferred, and plain
-  lyrics are shown if that's all there is.
+  lyrics are shown if that's all there is. A copy whose times most other copies contradict is passed over.
+- **Lyrics appear as soon as any are found.** The search for a better copy (word by word, or the right words) goes on in
+  the background, and the lyrics are exchanged in place. A search cut short by a bad connection is repeated by itself.
 - **Line sync that stays smooth.** It polls Spotify every second while music plays and interpolates the position
   locally every frame.
-- **Tap any line to jump there.** Also play/pause, previous/next, and a seek bar.
+- **Tap any line to jump there.** Also play/pause, previous/next, and a seek bar you can tap or drag.
 - **Adjustments:** text size, line spacing, timing offset (±0.1 s / ±0.5 s steps), left or centered alignment, karaoke on/off,
   show translations, highlight colour (default, album colour, green, gold, pink), background (blurred cover or
   album colour), full screen.
@@ -49,10 +51,9 @@ no server and no client secret.
 ## How it works
 
 ```
-Spotify Web API ──(PKCE OAuth, every 2s)──▶ currently-playing ─┐
-                                                               ├─▶ PlaybackClock (interpolates position)
-LRCLIB ──(get → search → free-text search)──▶ lyrics ──────────┤
-                                                               └─▶ rAF loop: active line + per-character fill
+Spotify Web API ──(PKCE OAuth, every second)──▶ currently-playing ──▶ PlaybackSync (position) ─┐
+                                                                                               ├─▶ active line + word fill
+NetEase (Chinese songs first) + LRCLIB (get → searches) ──▶ lyrics ────────────────────────────┘
 ```
 
 | File | What it does |
@@ -65,6 +66,10 @@ LRCLIB ──(get → search → free-text search)──▶ lyrics ────�
 | `public/js/report.js` | The Report button: sends the debug readout to an ntfy.sh topic |
 | `scripts/collect-reports.mjs` | Hourly job (`.github/workflows/reports.yml`) that files those reports as issues labelled `report` |
 | `public/js/clock.js` | Interpolates playback position between polls |
+| `public/js/config.js` | The settings of the site: Client ID, polling, lyric sources, report channel |
+| `public/js/net.js` | A deadline for every request |
+| `public/js/settings.js`, `theme.js`, `color.js` | Saved preferences, light/dark mode, colours from the album cover |
+| `public/js/demo.js` | The `?demo` songs and the simulated car |
 | `public/js/sync.js` | Follows what a short buffer of Spotify's late, noisy position reports agrees on |
 | `public/js/lyrics.js` | LRCLIB lookup with fallbacks, picks Lyricsfile → LRC → plain, caches in localStorage |
 | `public/js/qq.js` | Optional backup: timed lyrics from QQ Music through the relay |
@@ -77,6 +82,7 @@ LRCLIB ──(get → search → free-text search)──▶ lyrics ────�
 | `public/js/i18n.js` | English / 简体中文 strings |
 | `public/js/t2s.js` | Traditional → Simplified via the vendored opencc-js (`public/vendor/opencc-js/`) |
 | `public/js/s2t.js` | Simplified → Traditional, only for searching LRCLIB (~1 MB, loaded only after a miss) |
+| `scripts/smoke.mjs` | Opens the pages in headless Chrome before each deploy and checks that they start |
 | `public/js/storage.js` | localStorage, or an in-memory fallback if the browser blocks it |
 | `public/js/sun.js` | Day/night from the sun's position (vendored suncalc), for browsers that don't report dark mode |
 | `public/js/app.js` | UI wiring, polling loop, rendering |
@@ -116,10 +122,11 @@ then runs the tests and deploys the `public/` folder (`.github/workflows/deploy.
 - **LRCLIB** for every song. It is asked first for songs with non-Chinese names, and has word-by-word timing for some.
 - **NetEase Cloud Music (网易云音乐)** for songs with Chinese (or Japanese/Korean) names, where LRCLIB often has
   only plain text or nothing. It is asked first for those, through a public relay that needs no setup. LRCLIB is
-  searched at the same time and used when NetEase has no timed lyrics or the relay is slow or down — and also when
-  LRCLIB has word-by-word timing for the song and its words match NetEase's (if they differ, NetEase's are shown). For other songs
-  NetEase is the fallback when LRCLIB has nothing timed. The relay is run by a third party and could stop working;
-  `chineseSourcesFirst` and `neteaseApi` in `public/js/config.js` control this.
+  searched at the same time. Its lyrics are used when NetEase has no timed ones or the relay is slow or down — and also
+  when it has word-by-word timing for the song, with the same words at the same times as NetEase's (if they differ,
+  NetEase's stay). For other songs NetEase is the fallback when LRCLIB has nothing timed. The relay is run by a third
+  party and could stop working. It turns away more than about five requests in ten seconds, so the app spaces them out.
+  `chineseSourcesFirst` and `neteaseApi` in `public/js/config.js` control all this.
 - **QQ Music**, optionally, through a relay of your own (next section).
 
 ### 4. QQ Music backup (optional)
@@ -167,17 +174,19 @@ Spotify is stored "on the website".
   only for that calculation in the browser. If you decline, it isn't asked again for a month.
 - **LRCLIB sees the song name.** To find lyrics, the browser sends the track title, artist, album and duration to
   lrclib.net. Nothing else is sent, and nothing identifies you.
-- **For Chinese songs, a third party sees the song name.** Their title and artist are sent to a public relay
-  (`music-api.gdstudio.xyz`, run by GD Studio, not by NetEase or this project) to fetch lyrics from NetEase Cloud
-  Music. Nothing identifies you. Set `neteaseApi` to `''` in `config.js` to turn this off.
+- **A third party sees some song names.** For Chinese, Japanese and Korean songs, and for any other song LRCLIB has no
+  timed lyrics for, the title and artist are sent to a public relay (`music-api.gdstudio.xyz`, run by GD Studio, not by
+  NetEase or this project) to fetch lyrics from NetEase Cloud Music. Nothing identifies you. Set `neteaseApi` to `''`
+  in `config.js` to turn this off.
 - **With the QQ Music relay set,** the title and artist of each song are also sent to your
   relay on Cloudflare and from there to QQ Music. Nothing identifies you, and the relay stores nothing.
 - **The Report button sends a report to a public place.** Tapping the flag sends what the Debug section shows
   (song titles, timing numbers, recent events, browser type — nothing about the Spotify account) to a topic on
   [ntfy.sh](https://ntfy.sh), and an hourly job files it as a public issue in this repository. Nothing is sent
-  unless you tap it. Set `reportTopic` to `''` in `config.js` to remove the button.
+  unless you tap it. Set `reportTopic` to `''` in `config.js` to remove the button. (GitHub pauses scheduled jobs in a
+  repository without commits for 60 days; it can be switched on again under **Actions**.)
 - **Anyone using that device is logged in as you.** The login is remembered in that browser (for example the car).
-  Use ⚙️ → **Log out of Spotify** to remove it.
+  Use ⚙️ → **Log out of Spotify** to remove it, along with the saved lyrics and the log of recent songs.
 
 ## Tesla browser notes
 
@@ -192,7 +201,7 @@ The app is built for the car's Chromium-based browser:
   rather than `sessionStorage`.
 - **Staying logged in:** the refresh token in `localStorage` keeps you logged in across drives. Some owners report the
   car's browser losing site data after a reboot or software update. If that happens, just log in again. If the
-  browser refuses storage entirely, the app still works for that visit and says you'll need to log in next time.
+  browser refuses storage entirely, logging in isn't possible.
 - **Performance:** the background blur is pre-rendered on a 64 px canvas instead of a full-screen CSS blur, and the
   animation loop only touches the active line, to stay smooth on older car hardware.
 - **Full screen:** Tesla's browser generally doesn't support the Fullscreen API, so that setting only appears where
@@ -208,16 +217,19 @@ The app is built for the car's Chromium-based browser:
   - when one song follows another, the time from the first one's end to Spotify hearing of the next is compared
     with what is usual for the player. An ordinary change is taken as reported; one that took clearly longer was
     heard about late, and the extra time is added to the lyrics for that song;
-  - if Spotify is seen catching up shortly after a song starts, the size of that step is remembered and used for
-    skips made on the car's own controls;
   - **timing the car's reports:** each report from the car reaches Spotify with its own delay (measured in a real
     car: from 0.2 s to about 4 s), and Spotify counts the position from when it heard. Shortly after each song
     starts the app sends a command that changes nothing ("set repeat mode" to what it already is). The car gets it
     at once and reports where it is; the time until Spotify's state is refreshed is how late that report was, and
     is added to the lyrics (`public/js/nudge.js`). Later reports then only change how much is added. It asks again
-    about every 25 s while a song plays, which also brings news of a song change the car never got through to
-    Spotify;
-  - **Sync lyrics now** (⚙️ → Debug info): pauses for about two seconds, reads the exact position the car stopped
+    5 s after a song's first answer, whenever something was done on the car (a seek, a resume), and otherwise about
+    every 25 s while a song plays, which also brings news of a song change the car never got through to Spotify;
+  - until a song's report has been timed, the usual lateness (the middle of the last 15 timed ones) is added;
+  - after play, pause or a seek from the app, Spotify's replies describe the moment before until the car has reported.
+    They are ignored for a few seconds; if the command is refused, the lyrics carry on as if nothing was tapped;
+  - when Spotify can't reach the car, or says nothing is playing right after a request, the requests stop for a few
+    minutes and the lyrics keep running on the app's own clock;
+  - **Sync lyrics now** (⚙️ → under Timing offset): pauses for about two seconds, reads the exact position the car stopped
     at, and runs the lyrics from there. Tapping a lyric line also leaves the lyrics exactly on the song;
   - replies that took seconds to arrive (slow network, busy page) are left out of the buffer;
   - a tapped line is held until Spotify confirms it.
@@ -226,7 +238,7 @@ The app is built for the car's Chromium-based browser:
   send commands to (the app must notice and send nothing); add `&listed` for the case where Spotify still lists
   the car as active and refuses the request (the song must stay on screen when Spotify then says nothing is playing).
 - **Dark mode:** Tesla's browser answers the dark-mode query but doesn't follow the car's day/night display, so it
-  is detected by its user agent (`Tesla/…`) and Auto switches at sunrise and sunset instead.
+  is detected by its user agent (`Tesla/…`, which newer car browsers no longer send) and Auto switches at sunrise and sunset instead.
 - **Restrictions you can't control:** Parental Controls can disable the browser, and whether it can be used while
   driving depends on your software version and region.
 
@@ -235,6 +247,7 @@ The app is built for the car's Chromium-based browser:
 ```bash
 npm start        # serves public/ at http://127.0.0.1:5173/
 npm test         # unit tests (node:test)
+npm run smoke    # opens the pages in headless Chrome and checks that they start
 ```
 
 Third-party browser code is vendored into `public/vendor/`, so the site needs no build step or CDN. To update it, bump
@@ -253,8 +266,8 @@ Spotify login locally, register `http://127.0.0.1:5173/` as a redirect URI.
   seconds longer or shorter (usually a different intro), the app still shows it but says the timing may be off. Its
   timestamps are built into the lyrics file, so use − / + to adjust. It searches again for a better match a day later.
 - Most songs, and all lyrics from NetEase or QQ Music, have line timing only, so they highlight line by line.
-- Spotify reports the playback position only every couple of seconds, so after a seek the lyrics may take a moment to
-  settle.
+- After something is done on the car itself, Spotify hears of it with a delay of up to a few seconds, so the lyrics take
+  a moment to follow.
 
 ## Third-party code
 

@@ -26,9 +26,9 @@ html[data-theme="dark"] {
   --bg-deep: var(--cover-dark-deep);
   --fg: #fff;
   --on-fg: #000;
-  --fg-2: rgba(255, 255, 255, 0.74);
-  --fg-3: rgba(255, 255, 255, 0.52);
-  --dim: rgba(255, 255, 255, 0.5);
+  --fg-2: rgba(255, 255, 255, 0.8);
+  --fg-3: rgba(255, 255, 255, 0.62);
+  --dim: rgba(255, 255, 255, 0.58); /* lines around the current one: the next must stay readable at a glance */
   --dim-active: rgba(255, 255, 255, 0.36);
   --surface: rgba(255, 255, 255, 0.1);
   --surface-2: rgba(255, 255, 255, 0.17);
@@ -54,8 +54,8 @@ html[data-theme="light"] {
   --fg: #121212;
   --on-fg: #fff;
   --fg-2: rgba(0, 0, 0, 0.68);
-  --fg-3: rgba(0, 0, 0, 0.48);
-  --dim: rgba(0, 0, 0, 0.42);
+  --fg-3: rgba(0, 0, 0, 0.58);
+  --dim: rgba(0, 0, 0, 0.6);
   --dim-active: rgba(0, 0, 0, 0.28);
   --surface: rgba(0, 0, 0, 0.06);
   --surface-2: rgba(0, 0, 0, 0.11);
@@ -269,7 +269,10 @@ html[data-bg="color"] .backdrop .tint { background: var(--tint-flat); }
 
 .player {
   display: grid;
-  grid-template-columns: minmax(320px, 36vw) minmax(0, 1fr);
+  /* The left column is wide enough for one row of buttons, and nothing is taller than the
+     window: the cover gives way first (see .cover-wrap). */
+  grid-template-columns: minmax(446px, 36vw) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   height: 100vh;
   height: 100dvh;
 }
@@ -282,14 +285,17 @@ html[data-bg="color"] .backdrop .tint { background: var(--tint-flat); }
   gap: clamp(10px, 2.2vh, 24px);
   padding: clamp(16px, 4vh, 48px) clamp(12px, 2vw, 32px) clamp(16px, 4vh, 48px) clamp(16px, 3vw, 56px);
   min-width: 0;
+  min-height: 0;
 }
 .side > * { width: 100%; max-width: min(46vh, 440px); }
 
-.cover-wrap { aspect-ratio: 1; }
+.side > * { flex: none; }
+.side > .cover-wrap { flex: 0 1 auto; min-height: 0; aspect-ratio: 1; }
 .cover {
   display: block;
-  width: 100%;
   height: 100%;
+  aspect-ratio: 1;
+  margin: 0 auto;
   object-fit: cover;
   border-radius: 14px;
   box-shadow: var(--shadow);
@@ -336,12 +342,24 @@ body.is-paused .cover { transform: scale(0.94); }
 .demo-chip { display: none; }
 body.is-demo .demo-chip { display: inline-flex; }
 
-.seekbar { position: relative; height: 28px; cursor: pointer; touch-action: none; }
+/* A fingertip-sized target (44px) around a thin line. --above / --below: how much of it
+   reaches past the --bar height the bar takes up in the layout. */
+.progress { position: relative; z-index: 1; }
+.seekbar {
+  --bar: 28px;
+  --above: 6px;
+  --below: 10px;
+  position: relative;
+  height: calc(var(--bar) + var(--above) + var(--below));
+  margin: calc(-1 * var(--above)) 0 calc(-1 * var(--below));
+  cursor: pointer;
+  touch-action: none;
+}
 .seekbar .track {
   position: absolute;
   left: 0;
   right: 0;
-  top: 50%;
+  top: calc(var(--above) + var(--bar) / 2);
   height: 5px;
   margin-top: -2.5px;
   border-radius: 3px;
@@ -372,6 +390,22 @@ body.is-demo .demo-chip { display: inline-flex; }
   background: var(--fg);
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.3);
 }
+.seekbar.dragging .track { height: 9px; margin-top: -4.5px; }
+.seekbar.dragging .thumb::after { transform: scale(1.5); top: -2.5px; }
+/* The time under the finger while dragging. */
+.seek-bubble {
+  position: absolute;
+  top: calc(var(--above) + var(--bar) / 2 + 16px);
+  transform: translateX(-50%);
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--fg);
+  color: var(--on-fg);
+  font-size: 18px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
 .times {
   display: flex;
   justify-content: space-between;
@@ -384,8 +418,11 @@ body.is-demo .demo-chip { display: inline-flex; }
 .controls { display: flex; align-items: center; justify-content: center; gap: clamp(12px, 2vw, 28px); }
 .tools { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px; }
 .side > .tools { max-width: none; }
-.tools .pill { height: 44px; min-width: 44px; padding: 0 12px; }
-.tools .pill.icon { width: 44px; padding: 0; font-size: 21px; }
+@media (min-width: 821px) {
+  .side > .tools { width: max-content; flex-wrap: nowrap; }
+}
+.tools .pill { height: 48px; min-width: 47px; padding: 0 12px; }
+.tools .pill.icon { width: 48px; padding: 0; font-size: 21px; }
 .tools .group { display: inline-flex; gap: 2px; }
 .tools .group .pill:first-child { border-radius: 999px 6px 6px 999px; }
 .tools .group .pill:last-child { border-radius: 6px 999px 999px 6px; }
@@ -599,7 +636,7 @@ body.is-demo .spotify-only { display: none; }
 .report p { margin: 0 0 6px; }
 .report ul { margin: 0 0 8px; padding-left: 1.2em; }
 .report .note { color: var(--fg-2); }
-.debug { margin-top: 14px; }
+.debug { margin-top: 14px; scroll-margin-top: 84px; } /* clear of the sheet's sticky header */
 .debug summary { cursor: pointer; padding: 10px 0; font-weight: 600; }
 .debug pre { white-space: pre-wrap; word-break: break-word; font: 13.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; user-select: text; -webkit-user-select: text; }
 
@@ -652,6 +689,7 @@ html[data-layout="compact"] .side > * { width: auto; max-width: none; }
 html[data-layout="compact"] .cover-wrap {
   grid-area: cover;
   width: clamp(48px, 7vh, 68px);
+  align-self: start;
   margin: max(14px, env(safe-area-inset-top)) 0 0 clamp(16px, 3vw, 40px);
 }
 html[data-layout="compact"] .cover { border-radius: 8px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25); }
@@ -662,7 +700,7 @@ html[data-layout="compact"] .artist { font-size: clamp(14px, calc(0.5vw + 0.8vh)
 html[data-layout="compact"] .chips { display: none; }
 html[data-layout="compact"] .conn { grid-area: conn; margin: 6px clamp(16px, 3vw, 40px) 0; }
 html[data-layout="compact"] .progress { grid-area: progress; margin: 8px clamp(16px, 3vw, 40px) 0; }
-html[data-layout="compact"] .seekbar { height: 20px; }
+html[data-layout="compact"] .seekbar { --bar: 20px; --above: 8px; --below: 16px; }
 html[data-layout="compact"] .times { display: none; }
 html[data-layout="compact"] .controls {
   grid-area: controls;
@@ -681,6 +719,20 @@ html[data-layout="compact"] .tools {
   padding: 8px clamp(16px, 3vw, 40px) max(12px, env(safe-area-inset-bottom));
 }
 html[data-layout="compact"] #btn-menu { margin-left: auto; }
+/* Wide enough for the car's window: larger buttons, for a finger in a moving car. */
+@media (min-width: 601px) {
+  html[data-layout="compact"] .tools { gap: 10px; }
+  html[data-layout="compact"] .tools .pill { height: 54px; min-width: 56px; }
+  html[data-layout="compact"] .tools .pill.icon { width: 54px; min-width: 54px; font-size: 24px; }
+  html[data-layout="compact"] .tools .pill svg { font-size: 24px; }
+  html[data-layout="compact"] .tools .sync-label { min-width: 84px; font-size: 16px; }
+  html[data-layout="compact"] .small-a { font-size: 17px; }
+  html[data-layout="compact"] .big-a { font-size: 25px; }
+  html[data-layout="compact"] .icon-btn { width: 56px; height: 56px; font-size: 32px; }
+  html[data-layout="compact"] .icon-btn.play { width: 60px; height: 60px; font-size: 30px; }
+  html[data-layout="compact"] .controls { gap: 8px; }
+  html[data-layout="compact"] .toast { bottom: 94px; }
+}
 html[data-layout="compact"] .toast { bottom: 84px; }
 
 /* Phones and other narrow windows: tighter header and buttons. */
