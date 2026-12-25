@@ -22,6 +22,8 @@ no server and no client secret.
   lyrics are shown if that's all there is. A copy whose times most other copies contradict is passed over.
 - **Lyrics appear as soon as any are found.** The search for a better copy (word by word, or the right words) goes on in
   the background, and the lyrics are exchanged in place. A search cut short by a bad connection is repeated by itself.
+- **The next song's lyrics are fetched early.** While a song plays, the app looks at Spotify's queue and gets the next
+  song's lyrics, so they are there as soon as Spotify reports the change. Spotify still decides when that is.
 - **Line sync that stays smooth.** It polls Spotify every second while music plays and interpolates the position
   locally every frame.
 - **Tap any line to jump there.** Also play/pause, previous/next, and a seek bar you can tap or drag.
@@ -72,6 +74,7 @@ NetEase (Chinese songs first) + LRCLIB (get → searches) ──▶ lyrics ─�
 | `public/js/demo.js` | The `?demo` songs and the simulated car |
 | `public/js/sync.js` | Follows what a short buffer of Spotify's late, noisy position reports agrees on |
 | `public/js/lyrics.js` | LRCLIB lookup with fallbacks, picks Lyricsfile → LRC → plain, caches in localStorage |
+| `public/js/ahead.js` | Fetches the lyrics of the next song in Spotify's queue while the current one plays |
 | `public/js/qq.js` | Optional backup: timed lyrics from QQ Music through the relay |
 | `public/js/netease.js` | Timed lyrics from NetEase Cloud Music through a public relay; asked first for Chinese songs |
 | `relay/qq-lyrics-worker.js` | The relay (a Cloudflare Worker) that passes lyric requests on to QQ Music; not part of the site |
@@ -173,7 +176,8 @@ Spotify is stored "on the website".
   your location once to work out sunrise and sunset. It is rounded to about 10 km, stored in `localStorage`, and used
   only for that calculation in the browser. If you decline, it isn't asked again for a month.
 - **LRCLIB sees the song name.** To find lyrics, the browser sends the track title, artist, album and duration to
-  lrclib.net. Nothing else is sent, and nothing identifies you.
+  lrclib.net. Nothing else is sent, and nothing identifies you. This includes the next song in your queue, even if you
+  end up not playing it.
 - **A third party sees some song names.** For Chinese, Japanese and Korean songs, and for any other song LRCLIB has no
   timed lyrics for, the title and artist are sent to a public relay (`music-api.gdstudio.xyz`, run by GD Studio, not by
   NetEase or this project) to fetch lyrics from NetEase Cloud Music. Nothing identifies you. Set `neteaseApi` to `''`

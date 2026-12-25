@@ -223,13 +223,20 @@ export function createSpotify({ auth, fetchFn = (...a) => globalThis.fetch(...a)
     },
     /** Set the repeat mode: 'off', 'context' or 'track'. */
     setRepeat: (mode) => api('PUT', '/me/player/repeat', { query: { state: mode } }),
+    /** The track or episode that comes after `trackId`; null if there is none or another one is playing. */
+    async upNext(trackId) {
+      const data = await api('GET', '/me/player/queue');
+      if (data?.currently_playing?.id !== trackId) return null;
+      return normalizePlayback({ item: data.queue?.[0] }).track;
+    },
     /**
      * The current track's names as Spotify shows them in `language` ('en', 'zh-TW', …).
-     * Returns null if a different track is playing by now.
+     * Returns null if a different track is playing by now. `queued`: it may also be one
+     * that is still to come.
      */
-    async namesIn(trackId, language) {
-      const data = await api('GET', '/me/player/currently-playing', { headers: { 'Accept-Language': language } });
-      const item = data?.item;
+    async namesIn(trackId, language, { queued = false } = {}) {
+      const data = await api('GET', queued ? '/me/player/queue' : '/me/player/currently-playing', { headers: { 'Accept-Language': language } });
+      const item = queued ? [data?.currently_playing, ...(data?.queue || [])].find((i) => i?.id === trackId) : data?.item;
       if (!item || item.type !== 'track' || item.id !== trackId) return null;
       return { name: item.name, artists: (item.artists || []).map((a) => a.name), album: item.album?.name || '' };
     },

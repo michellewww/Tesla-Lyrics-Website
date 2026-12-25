@@ -259,3 +259,17 @@ test('without a readable Retry-After the wait doubles up to half a minute, until
   busy = true;
   assert.equal((await sp.nowPlaying().catch((x) => x)).retryAfterSec, 5);
 });
+
+test('upNext gives the song after the current one, and namesIn can name it', async () => {
+  const next = { ...TRACK_RESPONSE.item, id: 't2', name: 'Next' };
+  const fetchFn = fakeFetch(() => jsonResponse(200, { currently_playing: TRACK_RESPONSE.item, queue: [next] }));
+  const sp = createSpotify({ auth: fakeAuth(), fetchFn });
+  const track = await sp.upNext('t1');
+  assert.deepEqual([track.id, track.name, track.durationMs], ['t2', 'Next', 200_000]);
+  assert.match(fetchFn.calls[0].url, /\/me\/player\/queue$/);
+  assert.equal(await sp.upNext('other'), null); // the queue of another moment
+  assert.equal((await sp.namesIn('t2', 'en', { queued: true })).name, 'Next');
+  assert.equal((await sp.namesIn('t1', 'en', { queued: true })).name, 'Song'); // it has started by now
+  const empty = createSpotify({ auth: fakeAuth(), fetchFn: fakeFetch(() => jsonResponse(200, { currently_playing: TRACK_RESPONSE.item, queue: [] })) });
+  assert.equal(await empty.upNext('t1'), null);
+});

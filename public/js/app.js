@@ -1,6 +1,7 @@
 import { CONFIG } from './config.js';
 import { AuthError, createAuth, redirectUriFor } from './auth.js';
 import { ApiError, AuthRequiredError, RateLimitError, createSpotify } from './spotify.js';
+import { createAhead } from './ahead.js';
 import { clearSavedLyrics, createLyricsProvider } from './lyrics.js';
 import { createQQLyrics } from './qq.js';
 import { createNeteaseLyrics } from './netease.js';
@@ -96,6 +97,7 @@ const stats = { polls: 0, failed: 0, limited: 0, lastWaitSec: 0, lastError: null
 const state = {
   player: null,
   lyricsProvider: null,
+  ahead: null, // fetches the next song's lyrics early (ahead.js)
   auth: null,
   active: false,
   type: null,
@@ -234,6 +236,10 @@ async function boot() {
     backup: others.length ? (track, opts) => firstTimed(others, track, opts) : null,
     backupFirst: CONFIG.chineseSourcesFirst ? 'cjk' : false,
     cacheTag: `${CONFIG.lyricsRelay ? 'q' : ''}${CONFIG.neteaseApi ? 'n' : ''}${CONFIG.chineseSourcesFirst ? '1' : ''}v6`,
+  });
+  state.ahead = createAhead({
+    player: state.player,
+    getLyrics: (track, opts) => state.lyricsProvider.get(track, { alternates: otherNames(track, { queued: true }), ...opts }),
   });
   showScreen('player');
   renderAllText();
@@ -512,6 +518,7 @@ function applyPlayback(pb) {
     // Ask the player to report afresh after each song change, and time its answers (nudge.js).
     if (changed) state.nudger?.trackStarted(track, { changeMs: clock.start?.changeMs ?? null, addedMs: clock.offset, reply: pb });
     else state.nudger?.report(pb);
+    if (state.isPlaying) state.ahead?.tick({ remainingMs: clock.remaining(), settled: !['loading', 'error'].includes(state.lyrics.status) && !state.lyricsTimer });
   } else {
     clock.stop();
   }
@@ -522,7 +529,8 @@ function applyPlayback(pb) {
 // ---------- track, artwork, lyrics ----------
 
 function setTrack(track) {
-  events.add(track ? `song: ${track.name.slice(0, 26)}` : 'no song');
+  const ready = state.ahead?.trackChanged(track?.id);
+  events.add(track ? `song: ${track.name.slice(0, 26)}${ready ? ' (lyrics were ready)' : ''}` : 'no song');
   endScrub();
   state.track = track;
   state.lastSecond = -1;
@@ -685,6 +693,16 @@ function lookAgain(track) {
   loadLyrics(track, { again: true });
 }
 
+/**
+ * Spotify shows names in the browser's language. The lyric sources may file the song under
+ * the other one, so its names are also asked for in English (when the artist is shown in
+ * Chinese/Japanese/Korean) or in Chinese (when shown in Latin letters: "JJ Lin").
+ */
+function otherNames(track, opts) {
+  if (!state.player.namesIn || track.isLocal) return undefined;
+  return () => state.player.namesIn(track.id, HAS_CJK.test(track.artists?.[0] || track.name) ? 'en' : 'zh-TW', opts);
+}
+
 /** Look up a song's lyrics and show them. `again`: a repeat in the background. */
 async function loadLyrics(track, { again = false } = {}) {
   noMoreTries();
@@ -698,13 +716,7 @@ async function loadLyrics(track, { again = false } = {}) {
   }
   try {
     const result = await state.lyricsProvider.get(track, {
-      // Spotify shows names in the browser's language. The lyric sources may file the song
-      // under the other one, so its names are also asked for in English (when the artist is
-      // shown in Chinese/Japanese/Korean) or in Chinese (when shown in Latin letters: "JJ Lin").
-      alternates:
-        state.player.namesIn && !track.isLocal
-          ? () => state.player.namesIn(track.id, HAS_CJK.test(track.artists?.[0] || track.name) ? 'en' : 'zh-TW')
-          : undefined,
+      alternates: otherNames(track),
       wanted: () => state.track?.id === track.id,
       onBetter: (better) => showBetter(better, track),
     });
